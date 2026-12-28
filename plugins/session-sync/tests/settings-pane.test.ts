@@ -122,7 +122,11 @@ function stubs(
     }
     if (args[0] === 'choices' && choicesError) return { value: { exitCode: 1, stdout: '', stderr: choicesError } }
     if (args[0] === 'shared') return { value: { exitCode: 0, stdout: JSON.stringify(shared), stderr: '' } }
-    if (args[0] === 'recent') return { value: { exitCode: 0, stdout: JSON.stringify({ device: 'devA', sessions: [
+    if (args[0] === 'request') return { value: { exitCode: 0, stdout: 'win-pc に共有を頼みました。\n', stderr: '' } }
+    if (args[0] === 'recent') return { value: { exitCode: 0, stdout: JSON.stringify({ device: 'devA', apps: [{ device: 'win-pc', at: '2026-12-07T09:00:00Z', sessions: [
+      { id: 'a1-ffffffff', key: 'example.com/me/remote', title: 'アプリの題名 A', last: '2026-12-07 09:00', section: '仕事', stored: true, local: true, behind: true, stale: false, root: '/Users/me/Git/remote', suggest: null, requested: false },
+      { id: 'a2-gggggggg', key: 'example.com/me/remote', title: 'まだ共有していない題名', last: '2026-12-07 08:00', stored: false, local: false, behind: false, stale: false, root: '/Users/me/Git/remote', suggest: null, requested: false },
+    ] }], sessions: [
       { key: 'example.com/me/remote', id: 'r2-eeeeeeee', title: 'Windows で始めた会話 2', last: '2026-12-06 10:00', device: 'win-pc', local: false, behind: false, root: null, suggest: '/Users/me/Git/remote' },
     ] }), stderr: '' } }
     if (args[0] === 'open') return { value: args[1] === 's1-bbbbbbbb' ? { exitCode: 1, stdout: '', stderr: 'ccshare: デスクトップアプリで開けませんでした (終了コード 1)。\nそのセッションが、ほかのターミナルで動いていない' } : { exitCode: 0, stdout: 'デスクトップアプリで開きます\n', stderr: '' } }
@@ -746,4 +750,30 @@ test('ほかの PC で最近使ったセッションを、取り込んで開く'
   expect(open!.argv.slice(-7)).toEqual(['open', 'r2-eeeeeeee', '--pull', '--project', 'example.com/me/remote', '--root', '/Users/me/Git/remote'])
   await ui.press({ key: 'tab-pull' })
   expect(await ui.find({ type: 'Text', text: /取り込んで、デスクトップアプリで開きました: Windows で始めた会話 2/ })).toBeDefined()
+})
+
+test('ほかの PC のアプリの一覧を同じ並びで出し、未共有のものは共有を頼める', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-sync-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-pull' })
+  await tick()
+  await ui.press({ key: 'tab-pull' })
+  expect(await ui.find({ type: 'Text', text: /win-pc のアプリの一覧/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /セクション 仕事 · remote · 取り込み済み・新しい続きあり/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /そのほか、ほかの PC で最近使ったセッション/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /win-pc で共有していません/ })).toBeDefined()
+  await ui.press({ key: 'request-a2-gggggggg' })
+  await tick()
+  const req = calls.find((c) => c.argv.includes('request'))
+  expect(req!.argv.slice(-6)).toEqual(['request', 'a2-gggggggg', '--project', 'example.com/me/remote', '--device', 'win-pc'])
+  await ui.press({ key: 'tab-pull' })
+  expect(await ui.find({ type: 'Text', text: /共有を頼みました。win-pc が次に同期すると取り込めます/ })).toBeDefined()
+  await ui.press({ key: 'pullopen-a1-ffffffff' })
+  await tick()
+  const open = calls.find((c) => c.argv.includes('--pull'))
+  expect(open!.argv.slice(-5)).toEqual(['open', 'a1-ffffffff', '--pull', '--project', 'example.com/me/remote'])
 })

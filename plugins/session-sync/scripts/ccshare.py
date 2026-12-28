@@ -650,6 +650,10 @@ def store_commit(cfg, message):
 
 
 def _store_commit(cfg, message):
+    try:
+        record_desktop(cfg)
+    except Exception as e:  # noqa: アプリの記録を読めなくても、送るのは止めない
+        print("ccshare: デスクトップアプリの一覧を読めませんでした: {}".format(e), file=sys.stderr)
     st = repo_path(cfg)
     encrypted = store_encryption(cfg)
     if encrypted:
@@ -2437,7 +2441,7 @@ def git_env_args(args):
     return out
 
 
-STORE_DATA = ("config", "projects", "ccshare.json", "mcp.json", ENC_DIR)
+STORE_DATA = ("config", "projects", "desktop", "ccshare.json", "mcp.json", ENC_DIR)
 
 
 def cmd_init(args):
@@ -2694,6 +2698,8 @@ def sync_user_mcp(cfg, state, push):
 def cmd_push(args):
     cfg = load_config()
     store_fetch(cfg)
+    for line in honor_requests(cfg):
+        print(line)
     state = load_state()
     st = store_path(cfg)
     if not args.no_settings:
@@ -3510,6 +3516,11 @@ def cmd_choices(args):
     """今の共有の状態を JSON で出す (選択肢を作るため)。--project を付けるとその作業フォルダのセッションの一覧。"""
     cfg = load_config()
     store_fetch(cfg)
+    try:
+        for line in honor_requests(cfg):  # 設定画面を開いたときにも、頼まれた共有を送る (stderr へ)
+            print(line)
+    except (RuntimeError, SystemExit) as e:
+        print("ccshare: 頼まれた共有を送れませんでした: {}".format(e), file=sys.stderr)
     if args.sections:
         out = section_list(cfg)
     elif args.project:
@@ -4131,7 +4142,7 @@ def cmd_encrypt(args):
         encrypt_off(cfg)
 
 
-PLAIN_DATA = ("config", "projects", "ccshare.json", "mcp.json")
+PLAIN_DATA = ("config", "projects", "desktop", "ccshare.json", "mcp.json")
 
 
 def encrypt_on(cfg, args):
@@ -4269,11 +4280,201 @@ def recent_sessions(cfg, limit=8):
 
 
 def cmd_recent(args):
-    """ほかの PC で最近使ったセッションを JSON で出す (設定画面の「取り込み」タブ用)。共有先を最新にしてから読む。"""
+    """ほかの PC で最近使ったセッションを JSON で出す (設定画面の「取り込み」タブ用)。共有先を最新にしてから読む。
+    "apps" は、ほかの PC のデスクトップアプリの左の一覧 (同じ題名・同じ並び)。"""
     cfg = load_config()
     if not args.no_fetch:
         store_fetch(cfg)
-    print_json({"device": device_id(cfg), "sessions": recent_sessions(cfg, args.limit)})
+    apps = desktop_lists(cfg, args.apps_limit)
+    in_apps = {(x["key"], x["id"]) for a in apps for x in a["sessions"]}
+    rows = [r for r in recent_sessions(cfg, args.limit + len(in_apps)) if (r["key"], r["id"]) not in in_apps][: args.limit]
+    print_json({"device": device_id(cfg), "apps": apps, "sessions": rows})
+
+
+# ---------------------------------------------------------------- デスクトップアプリの一覧を、ほかの PC に見せる
+# 各デバイスは、デスクトップアプリの左の一覧 (claude-code-sessions/*/*/local_*.json の題名・最後に使った時刻) を
+# 共有先の desktop/<デバイス>.json に書く (アプリのデータは読むだけ)。ほかの PC の取り込みタブは、それを
+# アプリと同じ題名・同じ並びで出す。まだ共有していないセッションは「共有を頼む」と desktop/requests/<相手>/<自分>.json
+# に書き、相手のデバイスが次に同期するときに共有して送る (送ったものは desktop/honored/<相手>.json に書く)。
+# 共有先の ccshare.json の "desktop_list": "all" (既定) / "shared" (共有しているものだけ) / "off" (書かない)。
+
+DESKTOP_LIST_MAX = 300
+
+
+def desktop_list_mode(cfg):
+    v = store_options(cfg).get("desktop_list", "all")
+    return v if v in ("all", "shared", "off") else "all"
+
+
+def desktop_records():
+    """このデバイスのデスクトップアプリの Claude Code のセッション (読むだけ): [{"id", "title", "at": ミリ秒, "cwd"}]"""
+    d = desktop_dir()
+    out = []
+    for f in (d / "claude-code-sessions").glob("*/*/local_*.json") if d else ():
+        try:
+            info = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(info, dict) or info.get("isArchived"):
+            continue
+        cli, cwd = info.get("cliSessionId"), info.get("cwd") or info.get("originCwd")
+        if not (isinstance(cli, str) and cli and isinstance(cwd, str) and cwd):
+            continue
+        at = info.get("lastActivityAt") or info.get("createdAt") or 0
+        out.append({"id": cli, "title": str(info.get("title") or ""), "at": at if isinstance(at, (int, float)) else 0,
+                    "cwd": cwd})
+    return out
+
+
+def ms_text(ms):
+    if not ms:
+        return ""
+    return datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+
+def desktop_key(cfg, cwd, cache):
+    """アプリのセッションのフォルダから、作業フォルダのキーを (リンク済みならそのキー、無ければ git の remote)。"""
+    if cwd not in cache:
+        key, _root = find_project(cfg, cwd)
+        if not key and Path(cwd).is_dir():
+            # git の remote が無いフォルダは、ほかのデバイスで同じ作業フォルダにならないので出さない
+            top = run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, check=False).stdout.strip()
+            key = git_remote_key(top) if top else None
+        cache[cwd] = key
+    return cache[cwd]
+
+
+def record_desktop(cfg):
+    """このデバイスのデスクトップアプリの一覧を、共有先の desktop/<デバイス>.json に書く。"""
+    f = store_path(cfg) / "desktop" / (safe_key(device_id(cfg)) + ".json")
+    mode = desktop_list_mode(cfg)
+    if mode == "off" or not desktop_dir():
+        if mode == "off" and f.exists():
+            f.unlink()
+        return
+    groups, owner = desktop_sections()
+    names = {g["id"]: g["name"] for g in groups}
+    cache, rows = {}, []
+    for r in sorted(desktop_records(), key=lambda r: r["at"], reverse=True):
+        key = desktop_key(cfg, r["cwd"], cache)
+        if not key or project_excluded(cfg, key) or r["id"] in excluded_sessions(cfg, key):
+            continue
+        stored = stored_exists(project_store(cfg, key) / "sessions" / (r["id"] + ".jsonl"))
+        if mode == "shared" and not stored:
+            continue
+        row = {"id": r["id"], "key": key, "title": r["title"], "last": ms_text(r["at"])}
+        if names.get(owner.get(r["id"])):
+            row["section"] = names[owner[r["id"]]]
+        rows.append(row)
+        if len(rows) >= DESKTOP_LIST_MAX:
+            break
+    old = load_json(f, {})
+    if isinstance(old, dict) and old.get("sessions") == rows:
+        return
+    save_json(f, {"device": device_id(cfg), "at": now(), "sessions": rows})
+
+
+def desktop_requests(cfg, target):
+    """target のデバイスに頼まれた共有: {(キー, ID)}。共有したものは除く。"""
+    d = store_path(cfg) / "desktop" / "requests" / safe_key(target)
+    done = load_json(store_path(cfg) / "desktop" / "honored" / (safe_key(target) + ".json"), {})
+    done = {(k, i) for k, ids in (done.items() if isinstance(done, dict) else ()) for i in ids}
+    out = set()
+    for f in sorted(d.glob("*.json")) if d.is_dir() else ():
+        v = load_json(f, {})
+        for k, ids in (v.items() if isinstance(v, dict) else ()):
+            out |= {(k, i) for i in ids if isinstance(i, str)}
+    return out - done
+
+
+def desktop_lists(cfg, limit=30):
+    """ほかのデバイスのデスクトップアプリの一覧: [{"device", "at", "sessions": [行]}]。
+    行: {"id", "key", "title", "last", "section", "stored": 共有先にあるか, "local", "behind", "root", "suggest", "requested"}"""
+    d = store_path(cfg) / "desktop"
+    me = safe_key(device_id(cfg))
+    out, local_by_key = [], {}
+    for f in sorted(d.glob("*.json")) if d.is_dir() else ():
+        if f.stem == me:
+            continue
+        v = load_json(f, {})
+        if not isinstance(v, dict) or not isinstance(v.get("sessions"), list):
+            continue
+        dev = str(v.get("device") or f.stem)
+        asked = desktop_requests(cfg, f.stem)
+        rows = []
+        for x in v["sessions"][:limit]:
+            if not isinstance(x, dict) or not x.get("id") or not x.get("key"):
+                continue
+            key, sid = x["key"], x["id"]
+            if project_excluded(cfg, key) or sid in excluded_sessions(cfg, key):
+                continue
+            sf = project_store(cfg, key) / "sessions" / (sid + ".jsonl")
+            stored = stored_exists(sf)
+            root = cfg.get("projects", {}).get(key)
+            if key not in local_by_key:
+                local_by_key[key] = local_sessions(root) if root else {}
+            lp = local_by_key[key].get(sid, (None,))[0]
+            last_stored = tail_time(sf) if stored else ""
+            rows.append({"id": sid, "key": key, "title": str(x.get("title") or ""), "last": str(x.get("last") or ""),
+                         "section": x.get("section"), "stored": stored, "local": lp is not None,
+                         "behind": lp is not None and stored and (tail_time(lp) or "") < last_stored,
+                         # アプリでは使ったのに、共有先にはまだその続きが無い (元の PC が次に送るまで)
+                         "stale": stored and bool(x.get("last")) and last_stored[:16] < str(x.get("last"))[:16],
+                         "root": root, "suggest": None if root else suggest_root(cfg, key),
+                         "requested": not stored and (key, sid) in asked})
+        out.append({"device": dev, "at": v.get("at"), "sessions": rows})
+    out.sort(key=lambda a: max([x["last"] for x in a["sessions"]] or [""]), reverse=True)
+    return out
+
+
+def cmd_request(args):
+    """ほかのデバイスに、まだ共有していないセッションの共有を頼む (相手が次に同期するときに送る)。"""
+    cfg = load_config()
+    store_fetch(cfg)
+    if desktop_list_mode(cfg) != "all":
+        raise RuntimeError("共有していないセッションは、ほかのデバイスに頼めない設定です (desktop_list)。")
+    f = store_path(cfg) / "desktop" / "requests" / safe_key(args.device) / (safe_key(device_id(cfg)) + ".json")
+    v = load_json(f, {})
+    v = v if isinstance(v, dict) else {}
+    ids = set(v.get(args.project, []))
+    ids.add(args.id)
+    v[args.project] = sorted(ids)
+    save_json(f, v)
+    store_commit(cfg, "ccshare: request from {}".format(device_id(cfg)))
+    print("{} に共有を頼みました。{} で Claude Code を使うか、Claude が答えると送られます。".format(args.device, args.device))
+
+
+def honor_requests(cfg):
+    """ほかのデバイスから頼まれたセッションを共有して送る。戻り値: メッセージの行"""
+    if desktop_list_mode(cfg) != "all":
+        return []
+    me = device_id(cfg)
+    asked = desktop_requests(cfg, me)
+    if not asked:
+        return []
+    mine = {r["id"]: r for r in desktop_records()}
+    cache, body, done = {}, {"sessions": [], "roots": {}}, {}
+    for key, sid in sorted(asked):
+        r = mine.get(sid)
+        if not r or desktop_key(cfg, r["cwd"], cache) != key or project_excluded(cfg, key) or sid in excluded_sessions(cfg, key):
+            continue  # このデバイスのアプリに無い (ほかのデバイスのもの)、または共有しないことにしたもの
+        root = cfg.get("projects", {}).get(key) or run(["git", "rev-parse", "--show-toplevel"], cwd=r["cwd"], check=False).stdout.strip()
+        if not root:
+            continue
+        body["sessions"].append({"key": key, "id": sid, "share": True})
+        body["roots"].setdefault(key, root)
+        done.setdefault(key, []).append(sid)
+    if not done:
+        return []
+    msgs = apply_changes(cfg, body)
+    f = store_path(cfg) / "desktop" / "honored" / (safe_key(me) + ".json")
+    old = load_json(f, {})
+    old = old if isinstance(old, dict) else {}
+    for k, ids in done.items():
+        old[k] = sorted(set(old.get(k, [])) | set(ids))
+    save_json(f, old)
+    store_commit(cfg, "ccshare: shared on request from {}".format(me))
+    return ["ほかのデバイスに頼まれたセッションを {} 件共有しました。".format(sum(len(v) for v in done.values()))] + msgs
 
 
 def pull_one(cfg, key, sid, root=None):
@@ -4347,6 +4548,7 @@ def cmd_hook(args):
         if not key:
             return
         store_fetch(cfg)
+        print("\n".join(honor_requests(cfg)))
         state = load_state()
         if args.event == "start":
             pull_settings(cfg)
@@ -4451,6 +4653,7 @@ def turn_push(cfg, cwd):
                 key, root = auto_link(c, p.get("cwd") or cwd)
                 if key:
                     store_fetch(c)
+                    print("\n".join(honor_requests(c)), file=sys.stderr)
                     state = load_state()
                     lines = push_project(c, state, key, root)
                     save_state(state)
@@ -4537,7 +4740,13 @@ def main():
     a = sp.add_parser("recent", help="ほかの PC で最近使ったセッションを JSON で出す (設定画面用)")
     a.add_argument("--limit", type=int, default=8)
     a.add_argument("--no-fetch", action="store_true", help="共有先を取ってこない")
+    a.add_argument("--apps-limit", type=int, default=30, help="ほかの PC のアプリの一覧を、それぞれ何件まで出すか")
     a.set_defaults(fn=cmd_recent)
+    a = sp.add_parser("request", help="ほかのデバイスに、まだ共有していないセッションの共有を頼む")
+    a.add_argument("id")
+    a.add_argument("--project", required=True, help="作業フォルダのキー")
+    a.add_argument("--device", required=True, help="頼む相手のデバイス名")
+    a.set_defaults(fn=cmd_request)
     a = sp.add_parser("open", help="取り込んだセッションを Claude デスクトップアプリで開く (claude --desktop --resume)")
     a.add_argument("session", nargs="?", help="セッション ID か先頭の数文字 (既定: この作業フォルダで最後に更新したセッション)")
     a.add_argument("--print-command", action="store_true", help="開かずに、手で実行するコマンドを表示する")
