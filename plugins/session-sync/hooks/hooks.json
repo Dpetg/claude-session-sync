@@ -1,5 +1,5 @@
 {
-  "description": "自動同期 (/session-sync:auto on のときだけ動作): 起動時に pull、終了時に push。設定画面 (/session-sync-settings) は settings-pane.js",
+  "description": "自動同期 (/session-sync:auto on のときだけ動作): 起動時に pull、Claude が答えるたびと終了時に push (答えるたびの送信はバックグラウンド)。設定画面 (/session-sync-settings) は settings-pane.js",
   "modules": [
     "./settings-pane.js"
   ],
@@ -23,6 +23,17 @@
             "type": "command",
             "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/run.sh\" hook end",
             "timeout": 60
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/run.sh\" hook turn",
+            "async": true
           }
         ]
       }

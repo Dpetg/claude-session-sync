@@ -58,7 +58,7 @@ Project files themselves are expected to be shared with Git. This plugin only sh
 | `/session-sync:include project\|session [target]` | Undo an exclusion |
 | `/session-sync-settings` | Open the settings pane: toggle shared items, projects and conversations in lists and save |
 | `/session-sync:choose [items\|projects\|sessions]` | Pick shared items, projects and conversations from choices inside Claude Code |
-| `/session-sync:auto [on\|off]` | Pull on start / push on exit (per device) |
+| `/session-sync:auto [on\|off] [--turns on\|off]` | Pull on start / push after each reply and on exit (per device) |
 | `/session-sync:secrets [mask\|warn\|block]` | How to handle secrets found in conversations |
 | `/session-sync:slim [hooks\|images] [on\|off]` | Trim hook output and images from the shared copy |
 | `/session-sync:prune [--older-than DAYS] [--squash]` | Remove old conversations from the sync repository / squash its history |
@@ -76,6 +76,12 @@ Pulled conversations can also be continued in the Code tab of the Claude desktop
 The first two run Claude Code's official `claude --desktop --resume <ID>` in the conversation's folder. The conversation joins the app's sidebar and continues where it left off. session-sync never writes the app's files. This needs the `claude` command (Claude Code v2.1.285 or later), signed in with a Claude subscription (Pro, Max and so on). A conversation that is running in another terminal or in the background can't be opened. If it fails, run the command it prints in a terminal to see why.
 
 A conversation from another PC that is already in the app's sidebar is not the pulled copy. It is that PC's session, listed through your account because it was connected to Remote Control; opening it shows "Remote Control" at the bottom left and connects to that PC ("Can't reach your computer" when it is asleep). To continue on this device, open the pulled copy in one of the ways above.
+
+#### Continue a conversation from another PC
+
+The top of the settings pane's pull tab lists "ほかの PC で最近使ったセッション" (conversations recently used on other PCs), newest first, reading the latest state of the sync repository each time. Find the one with the same title as the entry in the app's sidebar and press "取り込んで開く" (pull and open): it pulls the conversation to this device (or brings it up to date) and opens it in the desktop app as this device's session. A project with no folder here yet goes to the suggested folder. From the command line: `ccshare open <ID> --pull --project <key>`.
+
+With auto sync on (`/session-sync:auto on`), conversations are also pushed in the background after each of Claude's replies (replies in quick succession are batched for about 3 minutes). So even if the original PC goes to sleep or shuts down, everything up to the last reply is in the sync repository and can be continued elsewhere. This adds commits; shrink the history with `/session-sync:prune --squash`, or push only on exit with `/session-sync:auto --turns off`.
 
 Up to v0.19.0 the shared copy also carried the conversation's link to Remote Control (its `bridge-session` lines), so a pulled copy could still try to connect to the original PC. From v0.20.0 these lines are never sent to the sync repository or written when pulling. Lines left in copies pulled by an earlier version are removed on the next pull or by "open in the desktop app". Lines written on this device are kept.
 
