@@ -2028,6 +2028,7 @@ def push_sessions(cfg, state, key, root, report=None, shared=None):
     only = only_sessions(cfg, key)
     pushed, conflicts = 0, []
     names = {}
+    sent = {}
     for sid, (f, _cwd) in sorted(sessions.items()):
         if sid in excluded or (only is not None and sid not in only and conflict_base(sid) not in only):
             continue
@@ -2069,12 +2070,14 @@ def push_sessions(cfg, state, key, root, report=None, shared=None):
             write_stored(dst, local)
             copy_session_dir(f.with_suffix(""), st / sid, to_store, to_store=True)
             state["sessions"][state_key(key, sid)] = L
+            sent[sid] = tail_time(f) or now()[:16].replace("T", " ")
             pushed += 1
         elif B == L or B == L_raw():
             pass  # ストアの方が新しい。pull で取り込む
         else:
             conflicts.append(sid)
     record_sections(cfg, key, names, set(sessions))
+    record_pushed(cfg, key, sent)
     return pushed, conflicts
 
 
@@ -2092,6 +2095,31 @@ def record_sections(cfg, key, names, local_ids):
         save_json(f, new)
     elif f.exists():
         f.unlink()
+
+
+def record_pushed(cfg, key, sent):
+    """このデバイスから送ったセッションと、その最後の時刻を共有先に書いておく (取り込みタブで
+    「どの PC で最近使ったか」を出すため)。デバイスごとに別のファイルにして、ほかのデバイスとぶつからないようにする。"""
+    if not sent:
+        return
+    f = project_store(cfg, key) / "pushed" / (safe_key(device_id(cfg)) + ".json")
+    old = load_json(f, {})
+    new = dict(sorted({**(old if isinstance(old, dict) else {}), **sent}.items()))
+    if new != old:
+        save_json(f, new)
+
+
+def last_pushers(cfg, key):
+    """共有先の各セッションを最後に送ったデバイス: {セッション ID: (デバイス名, 時刻)}"""
+    d = project_store(cfg, key) / "pushed"
+    out = {}
+    for f in sorted(d.glob("*.json")) if d.is_dir() else ():
+        v = load_json(f, {})
+        name = f.stem
+        for sid, at in (v.items() if isinstance(v, dict) else ()):
+            if isinstance(at, str) and (sid not in out or at > out[sid][1]):
+                out[sid] = (name, at)
+    return out
 
 
 def stored_sections(cfg, key):
@@ -2618,7 +2646,7 @@ def cmd_setup(args):
             # 暗号化した共有先で、このデバイスに鍵がまだない
             print(str(e))
             if not args.no_auto:
-                cmd_auto(argparse.Namespace(state="on"))
+                cmd_auto(argparse.Namespace(state="on", turns=None))
             return
         sync = argparse.Namespace(project=None, all=False, no_settings=False, quiet_hook=False)
         projects = store_path(cfg) / "projects"
@@ -2629,7 +2657,7 @@ def cmd_setup(args):
             print("共有先にデータがあるので、取り込みます (2台目以降)。")
             cmd_pull(argparse.Namespace(cmd="pull", **vars(sync)))
     if not args.no_auto:
-        cmd_auto(argparse.Namespace(state="on"))
+        cmd_auto(argparse.Namespace(state="on", turns=None))
 
 
 def cmd_link(args):
@@ -3624,6 +3652,14 @@ def cmd_open(args):
     """取り込んだセッションを Claude デスクトップアプリで開く (claude --desktop --resume <ID>)。"""
     cfg = load_json(ccshare_dir() / "config.json", None) or {}
     target = args.session
+    if args.pull:
+        # 取り込んで開く: 共有先を最新にして、そのセッションを取り込んでから開く
+        if not target or not args.project:
+            raise RuntimeError("--pull にはセッション ID と --project (作業フォルダのキー) を指定してください。")
+        cfg = load_config()
+        store_fetch(cfg)
+        for m in pull_one(cfg, args.project, target, args.root):
+            print(m)
     if not target:
         # 省略時はこの作業フォルダで最後に更新したセッション
         key, root = find_project(cfg, os.getcwd()) if cfg else (None, None)
@@ -4173,6 +4209,58 @@ def encrypt_off(cfg):
     print("暗号化をやめ、共有先を平文に戻しました。鍵 ({}) はこのデバイスに残しています。".format(key_path()))
 
 
+def recent_sessions(cfg, limit=8):
+    """共有先のセッションを、最後に使った時刻の新しい順に: ほかの PC で使ったセッションを、このデバイスで続けるため。"""
+    rows = []
+    pdir = store_path(cfg) / "projects"
+    me = safe_key(device_id(cfg))
+    for d in sorted(pdir.iterdir()) if pdir.is_dir() else ():
+        info = load_json(d / "project.json", None)
+        if not isinstance(info, dict) or not info.get("key"):
+            continue
+        key = info["key"]
+        if project_excluded(cfg, key):
+            continue
+        who = last_pushers(cfg, key)
+        excluded = excluded_sessions(cfg, key)
+        for sid, f in stored_sessions(d / "sessions").items():
+            if sid in excluded:
+                continue
+            dev, at = who.get(sid, (None, None))
+            rows.append({"key": key, "id": sid, "last": tail_time(f) or at or "", "device": dev, "f": f})
+    rows.sort(key=lambda r: r["last"], reverse=True)
+    # このデバイスで最後に使ったものは「ほかの PC のセッション」ではないので外す
+    rows = [r for r in rows if r["device"] != me][:limit]
+    local_by_key = {}
+    for r in rows:
+        root = cfg.get("projects", {}).get(r["key"])
+        if r["key"] not in local_by_key:
+            local_by_key[r["key"]] = local_sessions(root) if root else {}
+        lp = local_by_key[r["key"]].get(r["id"], (None,))[0]
+        r["title"] = quick_title(r.pop("f"))
+        r["local"] = lp is not None
+        # 取り込み済みでも、ほかの PC で続きが書かれていれば「新しい続きあり」
+        r["behind"] = lp is not None and (tail_time(lp) or "") < r["last"]
+        r["root"] = root
+        r["suggest"] = None if root else suggest_root(cfg, r["key"])
+    return rows
+
+
+def cmd_recent(args):
+    """ほかの PC で最近使ったセッションを JSON で出す (設定画面の「取り込み」タブ用)。共有先を最新にしてから読む。"""
+    cfg = load_config()
+    if not args.no_fetch:
+        store_fetch(cfg)
+    print(json.dumps({"device": device_id(cfg), "sessions": recent_sessions(cfg, args.limit)}, ensure_ascii=False))
+
+
+def pull_one(cfg, key, sid, root=None):
+    """共有先の 1 つのセッションを、このデバイスに取り込む (まだ取り込み先が無ければ root か候補のフォルダに)。"""
+    if not stored_exists(project_store(cfg, key) / "sessions" / (sid + ".jsonl")):
+        raise RuntimeError("セッション {} は共有先にありません。".format(sid))
+    return apply_changes(cfg, {"pull": [{"key": key, "sessions": [sid], "root": root}]})
+
+
 def cmd_apply(args):
     """選んだ変更をまとめて反映する。JSON は引数か標準入力 (-) で渡す:
     {"items": {名前: 共有するか}, "projects": {キー: 除外するか}, "sessions": [{"key", "id", "excluded"}]}"""
@@ -4191,10 +4279,18 @@ def cmd_auto(args):
     cfg = load_config()
     if args.state:
         cfg["auto"] = args.state == "on"
+    if getattr(args, "turns", None):
+        cfg["turn_push"] = args.turns == "on"
+    if args.state or getattr(args, "turns", None):
         save_config(cfg)
     print("自動同期: {}".format("オン" if cfg.get("auto") else "オフ"))
     if cfg.get("auto"):
         print("リンク済みの作業フォルダで Claude Code を開くと pull、終了すると push します。")
+        if cfg.get("turn_push", True):
+            print("Claude が答えるたびにも送ります (続けて答えるときは {} 分ほどまとめて送ります)。"
+                  "止めるには /session-sync:auto --turns off。".format(max(1, TURN_GAP // 60)))
+        else:
+            print("答えるたびには送りません (/session-sync:auto --turns on で送ります)。")
 
 
 def cmd_hook(args):
@@ -4214,6 +4310,14 @@ def cmd_hook(args):
     if not cfg or not cfg.get("auto"):
         return
     cwd = data.get("cwd") or os.getcwd()
+    if args.event == "turn":
+        if cfg.get("turn_push", True):
+            out, sys.stdout = sys.stdout, sys.stderr  # バックグラウンドのフック: Claude には何も渡さない
+            try:
+                turn_push(cfg, cwd)
+            finally:
+                sys.stdout = out
+        return
     out = sys.stdout
     sys.stdout = sys.stderr  # 詳細は stderr へ。stdout は Claude への短い要約だけ
     try:
@@ -4232,13 +4336,97 @@ def cmd_hook(args):
             if n:
                 out.write("session-sync: 他のデバイスのセッション・メモリを {} 件取り込みました (/session-sync:list で一覧)。\n".format(n))
         else:
-            print("\n".join(sync_user_mcp(cfg, state, push=True) + push_project(cfg, state, key, root)))
-            save_state(state)
-            store_commit(cfg, "ccshare: auto push from {} at {}".format(device_id(cfg), now()))
+            with store_lock(wait=50) as got:
+                if not got:
+                    print("ccshare: ほかの送信が終わらないので、今回は送りませんでした (次に送ります)。", file=sys.stderr)
+                    return
+                state = load_state()
+                print("\n".join(sync_user_mcp(cfg, state, push=True) + push_project(cfg, state, key, root)))
+                save_state(state)
+                store_commit(cfg, "ccshare: auto push from {} at {}".format(device_id(cfg), now()))
     except BaseException as e:  # noqa
         print("ccshare: {}".format(e), file=sys.stderr)
     finally:
         sys.stdout = out
+
+
+# ---------------------------------------------------------------- 答えるごとに送る (自動同期)
+# Claude が 1 回答えるたびに (Stop フック、バックグラウンド) 送る。続けて答えるときにまとめて送れるよう、
+# 最後の答えから TURN_QUIET 秒待ち、前に送ってから TURN_GAP 秒は空ける。元の PC がスリープしても、
+# 最後の答えまでは共有先に残る。
+
+TURN_QUIET = int(os.environ.get("CCSHARE_TURN_QUIET") or 20)
+TURN_GAP = int(os.environ.get("CCSHARE_TURN_GAP") or 180)
+LOCK_STALE = 15 * 60
+
+
+class store_lock:
+    """共有先を書き換える処理をデバイスの中で 1 つずつにする (答えるごとの送信と終了時の送信がぶつからないように)。"""
+
+    def __init__(self, wait=0):
+        self.wait, self.path, self.got = wait, ccshare_dir() / "store.lock", False
+
+    def __enter__(self):
+        import time
+        end = time.time() + self.wait
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        while True:
+            try:
+                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, str(os.getpid()).encode())
+                os.close(fd)
+                self.got = True
+                return True
+            except FileExistsError:
+                try:
+                    if time.time() - self.path.stat().st_mtime > LOCK_STALE:
+                        self.path.unlink()  # 落ちた処理が残した鍵
+                        continue
+                except OSError:
+                    continue
+            if time.time() >= end:
+                return False
+            time.sleep(0.5)
+
+    def __exit__(self, *exc):
+        if self.got:
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+        return False
+
+
+def turn_push(cfg, cwd):
+    import time
+    pending = ccshare_dir() / "turn-pending.json"
+    save_json(pending, {"cwd": cwd, "at": time.time()})
+    with store_lock() as got:
+        if not got:
+            return  # 送っている途中の処理が、あとでこの答えもまとめて送る
+        last = 0.0
+        while True:
+            p = load_json(pending, {})
+            wait = max(p.get("at", 0) + TURN_QUIET, last + TURN_GAP) - time.time()
+            if wait > 0:
+                time.sleep(min(wait, TURN_QUIET + TURN_GAP))
+                continue
+            started = time.time()
+            try:
+                c = load_json(ccshare_dir() / "config.json", None) or cfg
+                key, root = auto_link(c, p.get("cwd") or cwd)
+                if key:
+                    store_fetch(c)
+                    state = load_state()
+                    lines = push_project(c, state, key, root)
+                    save_state(state)
+                    store_commit(c, "ccshare: turn push from {} at {}".format(device_id(c), now()))
+                    print("\n".join(lines), file=sys.stderr)
+            except BaseException as e:  # noqa: 送れなくても Claude Code は止めない。次の答えか終了時に送る
+                print("ccshare: {}".format(e), file=sys.stderr)
+            last = time.time()
+            if load_json(pending, {}).get("at", 0) <= started:
+                return
 
 
 def main():
@@ -4312,9 +4500,16 @@ def main():
     a = sp.add_parser("apply", help="選んだ変更をまとめて反映する (/session-sync:choose 用)")
     a.add_argument("changes", nargs="?", help='JSON。省略か - で標準入力')
     a.set_defaults(fn=cmd_apply)
+    a = sp.add_parser("recent", help="ほかの PC で最近使ったセッションを JSON で出す (設定画面用)")
+    a.add_argument("--limit", type=int, default=8)
+    a.add_argument("--no-fetch", action="store_true", help="共有先を取ってこない")
+    a.set_defaults(fn=cmd_recent)
     a = sp.add_parser("open", help="取り込んだセッションを Claude デスクトップアプリで開く (claude --desktop --resume)")
     a.add_argument("session", nargs="?", help="セッション ID か先頭の数文字 (既定: この作業フォルダで最後に更新したセッション)")
     a.add_argument("--print-command", action="store_true", help="開かずに、手で実行するコマンドを表示する")
+    a.add_argument("--pull", action="store_true", help="共有先から取り込んでから開く (--project も指定する)")
+    a.add_argument("--project", help="--pull のときの作業フォルダのキー")
+    a.add_argument("--root", help="--pull で、まだ取り込み先が無いときのフォルダ (既定: 候補のフォルダ)")
     a.add_argument("--timeout", type=int, default=90, help=argparse.SUPPRESS)
     a.set_defaults(fn=cmd_open)
     a = sp.add_parser("update", help="プラグインの新しい版を確かめる / 更新する (claude plugin update)")
@@ -4336,9 +4531,10 @@ def main():
     a.set_defaults(fn=cmd_encrypt)
     a = sp.add_parser("auto", help="起動時 pull / 終了時 push の自動化 (このデバイス)")
     a.add_argument("state", nargs="?", choices=["on", "off"])
+    a.add_argument("--turns", choices=["on", "off"], help="Claude が答えるたびにも送るか (既定: on)")
     a.set_defaults(fn=cmd_auto)
     a = sp.add_parser("hook", help=argparse.SUPPRESS)
-    a.add_argument("event", choices=["start", "end"])
+    a.add_argument("event", choices=["start", "end", "turn"])
     a.set_defaults(fn=cmd_hook)
     args = ap.parse_args()
     if args.cmd == "hook":

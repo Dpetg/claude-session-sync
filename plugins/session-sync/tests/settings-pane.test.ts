@@ -122,6 +122,9 @@ function stubs(
     }
     if (args[0] === 'choices' && choicesError) return { value: { exitCode: 1, stdout: '', stderr: choicesError } }
     if (args[0] === 'shared') return { value: { exitCode: 0, stdout: JSON.stringify(shared), stderr: '' } }
+    if (args[0] === 'recent') return { value: { exitCode: 0, stdout: JSON.stringify({ device: 'devA', sessions: [
+      { key: 'example.com/me/remote', id: 'r2-eeeeeeee', title: 'Windows で始めた会話 2', last: '2026-12-06 10:00', device: 'win-pc', local: false, behind: false, root: null, suggest: '/Users/me/Git/remote' },
+    ] }), stderr: '' } }
     if (args[0] === 'open') return { value: args[1] === 's1-bbbbbbbb' ? { exitCode: 1, stdout: '', stderr: 'ccshare: デスクトップアプリで開けませんでした (終了コード 1)。\nそのセッションが、ほかのターミナルで動いていない' } : { exitCode: 0, stdout: 'デスクトップアプリで開きます\n', stderr: '' } }
     if (args[0] === 'apply') return hold ? hold.then(() => ({ value: applyResult })) : { value: applyResult }
     if (args.includes('--sections')) return { value: { exitCode: 0, stdout: JSON.stringify(SECTIONS), stderr: '' } }
@@ -723,4 +726,24 @@ test('旧名の古い session-share が残っていれば知らせ、ボタン�
   await tick()
   expect(reloads).toEqual(['reload-plugins'])
   updateCheck = UP_TO_DATE
+})
+
+test('ほかの PC で最近使ったセッションを、取り込んで開く', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-sync-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-pull' })
+  await tick()
+  await ui.press({ key: 'tab-pull' })
+  expect(await ui.find({ type: 'Text', text: /Windows で始めた会話 2/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /win-pc · remote · まだ取り込んでいません/ })).toBeDefined()
+  await ui.press({ key: 'pullopen-r2-eeeeeeee' })
+  await tick()
+  const open = calls.find((c) => c.argv.includes('--pull'))
+  expect(open!.argv.slice(-7)).toEqual(['open', 'r2-eeeeeeee', '--pull', '--project', 'example.com/me/remote', '--root', '/Users/me/Git/remote'])
+  await ui.press({ key: 'tab-pull' })
+  expect(await ui.find({ type: 'Text', text: /取り込んで、デスクトップアプリで開きました: Windows で始めた会話 2/ })).toBeDefined()
 })
