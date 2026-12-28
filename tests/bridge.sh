@@ -32,7 +32,8 @@ STA="$T/A/home/.ccshare/store/projects/example.com_me_app/sessions"
 
 # 以前の版が送った共有先 (s2 に A の Remote Control の行がある) を再現する
 bridge s2 cse_A2 >> "$STA/s2.jsonl"
-git -C "$T/A/home/.ccshare/store" commit -qam "old push" && git -C "$T/A/home/.ccshare/store" push -q
+dev A git -C "$T/A/home/.ccshare/store" commit -qam "old push"
+dev A git -C "$T/A/home/.ccshare/store" push -q
 
 dev B python3 "$S" init --remote "$T/remote.git" --device devB >/dev/null
 (cd "$PB" && dev B python3 "$S" pull) >/dev/null
