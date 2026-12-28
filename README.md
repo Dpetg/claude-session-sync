@@ -75,6 +75,10 @@ Pulled conversations can also be continued in the Code tab of the Claude desktop
 
 The first two run Claude Code's official `claude --desktop --resume <ID>` in the conversation's folder. The conversation joins the app's sidebar and continues where it left off. session-sync never writes the app's files. This needs the `claude` command (Claude Code v2.1.285 or later), signed in with a Claude subscription (Pro, Max and so on). A conversation that is running in another terminal or in the background can't be opened. If it fails, run the command it prints in a terminal to see why.
 
+A conversation from another PC that is already in the app's sidebar is not the pulled copy. It is that PC's session, listed through your account because it was connected to Remote Control; opening it shows "Remote Control" at the bottom left and connects to that PC ("Can't reach your computer" when it is asleep). To continue on this device, open the pulled copy in one of the ways above.
+
+Up to v0.19.0 the shared copy also carried the conversation's link to Remote Control (its `bridge-session` lines), so a pulled copy could still try to connect to the original PC. From v0.20.0 these lines are never sent to the sync repository or written when pulling. Lines left in copies pulled by an earlier version are removed on the next pull or by "open in the desktop app". Lines written on this device are kept.
+
 ### Updating the plugin
 
 When a new version is out, the band above the prompt shows `新しい版 vX.Y.Z があります` (a new version is available). Its button opens the settings pane: press **更新する** (update) at the top, then **今すぐ反映する** (apply now) to switch to the new version without restarting. Apply now is the same as typing `/reload-plugins`, which also works in the Desktop app's prompt. If the new version doesn't show up, restart the app. Your sharing settings and sessions are kept.

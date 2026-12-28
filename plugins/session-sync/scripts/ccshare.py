@@ -213,16 +213,100 @@ class PathMapper:
         return obj
 
 
-def convert_jsonl(text, fn_obj):
+# そのデバイスだけのつながりを記録する行。別のデバイスに持ち込むと、取り込んだセッションが元のデバイスの
+# Remote Control のセッションに結び付き、デスクトップアプリでは「Remote Control」(元の PC につながらない) と出る。
+# 共有先には送らず、取り込むときにも書かない。
+DEVICE_ONLY_TYPES = ("bridge-session",)
+
+
+def device_only_line(line):
+    if '"bridge-session"' not in line:
+        return False
+    try:
+        return json.loads(line).get("type") in DEVICE_ONLY_TYPES
+    except (ValueError, AttributeError):
+        return False
+
+
+def bridge_ids(text):
+    """jsonl に書かれた Remote Control のセッション ID (bridge-session 行の bridgeSessionId)。"""
+    out = set()
+    for line in text.splitlines():
+        if device_only_line(line):
+            try:
+                out.add(json.loads(line).get("bridgeSessionId"))
+            except ValueError:
+                pass
+    out.discard(None)
+    return out
+
+
+def convert_jsonl(text, fn_obj, keep_device=False):
+    """keep_device: bridge-session 行も残す (v0.19 までと同じ変換。以前に記録したハッシュと比べるときに使う)"""
     out = []
     for line in text.splitlines():
-        if not line.strip():
+        if not line.strip() or (not keep_device and device_only_line(line)):
             continue
         try:
             out.append(json.dumps(fn_obj(json.loads(line)), ensure_ascii=False, separators=(",", ":")))
         except ValueError:
             out.append(line)  # 壊れた行はそのまま
     return "\n".join(out) + ("\n" if out else "")
+
+
+def strip_device_lines(text):
+    lines = [l for l in text.splitlines() if l.strip() and not device_only_line(l)]
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def own_bridge_lines(local_text, foreign):
+    """手元のセッションの bridge-session 行のうち、このデバイスで書かれたもの (共有先から来た ID でないもの)。"""
+    return [l for l in local_text.splitlines() if device_only_line(l) and not (bridge_ids(l) & foreign)]
+
+
+_desktop_ids = None
+
+
+def desktop_session_ids():
+    """このデバイスのデスクトップアプリが持っているセッション (Claude Code のセッション ID)。読めなければ空。"""
+    global _desktop_ids
+    if _desktop_ids is None:
+        _desktop_ids = set()
+        d = desktop_dir()
+        for f in (d / "claude-code-sessions").glob("*/*/local_*.json") if d else ():
+            try:
+                cli = json.loads(f.read_text(encoding="utf-8")).get("cliSessionId")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if isinstance(cli, str) and cli:
+                _desktop_ids.add(cli)
+    return _desktop_ids
+
+
+def pulled_here(state, key, sid):
+    """このセッションは、ほかのデバイスから取り込んだものか。v0.20 からは取り込んだときに記録する。
+    それより前に取り込んだものは、このデバイスのデスクトップアプリが知らないセッションを取り込んだものとみなす
+    (元のデバイスでアプリが作ったセッションの Remote Control への結び付きを外さないため)。"""
+    if state_key(key, sid) in state.get("pulled", {}):
+        return True
+    return sid not in desktop_session_ids()
+
+
+def drop_foreign_bridge(f, foreign):
+    """取り込んだセッションに残っている、ほかのデバイスの Remote Control への結び付きを外す (以前の版で取り込んだもの)。
+    外したら True。"""
+    if not foreign:
+        return False
+    try:
+        text = read_text(f)
+    except OSError:
+        return False
+    lines = text.splitlines()
+    keep = [l for l in lines if not (device_only_line(l) and bridge_ids(l) & foreign)]
+    if len(keep) == len(lines):
+        return False
+    write_text(f, "\n".join(keep) + ("\n" if keep else ""))
+    return True
 
 
 def read_text(p):
@@ -1951,14 +2035,18 @@ def push_sessions(cfg, state, key, root, report=None, shared=None):
             names[sid] = section_name(sid)
         filt = SecretFilter(mode)
         to_store = store_converter(mapper, filt, slim)
-        local = convert_jsonl(read_text(f), to_store)
+        raw = read_text(f)
+        local = convert_jsonl(raw, to_store)
         if shared is not None:
             shared[sid] = session_slugs(local)
         L = sha(local)
+        # v0.19 までは bridge-session 行も送っていたので、以前に記録したハッシュは行を含む変換で比べる
+        L_raw = lambda raw=raw: sha(convert_jsonl(raw, store_converter(mapper, SecretFilter(mode), slim), keep_device=True))
         dst = st / (sid + ".jsonl")
-        S = sha(read_stored(dst)) if stored_exists(dst) else None
+        stored_text = read_stored(dst) if stored_exists(dst) else None
+        S = sha(stored_text) if stored_text is not None else None
         B = state["sessions"].get(state_key(key, sid))
-        if sid in pruned and L == B:
+        if sid in pruned and (B == L or B == L_raw()):
             continue  # 整理 (prune) 済みで、その後このセッションを続けていない
         if filt.found and report is not None:
             report[sid] = filt.summary()
@@ -1969,6 +2057,11 @@ def push_sessions(cfg, state, key, root, report=None, shared=None):
                 write_stored(dst, local)  # 以前の版で分割せずに置いた大きなセッションを分割し直す
             state["sessions"][state_key(key, sid)] = L
             continue
+        if S is not None and '"bridge-session"' in stored_text and sha(strip_device_lines(stored_text)) == L:
+            write_stored(dst, local)  # 以前の版が送った bridge-session 行だけが違う: 共有先から外す
+            state["sessions"][state_key(key, sid)] = L
+            pushed += 1
+            continue
         if S is None or S == B:
             if sid in pruned:
                 del pruned[sid]  # 整理後に続きを書いたセッションは、また共有する
@@ -1977,7 +2070,7 @@ def push_sessions(cfg, state, key, root, report=None, shared=None):
             copy_session_dir(f.with_suffix(""), st / sid, to_store, to_store=True)
             state["sessions"][state_key(key, sid)] = L
             pushed += 1
-        elif L == B:
+        elif B == L or B == L_raw():
             pass  # ストアの方が新しい。pull で取り込む
         else:
             conflicts.append(sid)
@@ -2191,19 +2284,33 @@ def pull_sessions(cfg, state, key, root, skip=()):
         stored = read_stored(src)
         if stored and not stored.endswith("\n"):
             continue  # クラウドドライブで同期の途中 (最後の行が欠けている)。次の pull で取り込む
-        S = sha(stored)
+        # v0.19 までは bridge-session 行も共有先に送っていた。比べるときは行を除いた中身 (S) と、
+        # 以前に記録したハッシュ (行を含む S_raw / L_raw) の両方を見る
+        S_raw = sha(stored)
+        S = sha(strip_device_lines(stored))
         B = state["sessions"].get(state_key(key, sid))
         local_text = convert_jsonl(stored, to_local)
         cwd = first_cwd_from_text(local_text) or root
+        foreign = bridge_ids(stored)  # 以前の版が共有先に送った、元のデバイスの Remote Control の ID
         if sid in have:
             f = have[sid][0]
-            L = sha(convert_jsonl(read_text(f), to_store))
+            raw = read_text(f)
+            L_raw = lambda raw=raw: sha(convert_jsonl(raw, to_store, keep_device=True))
+            if not pulled_here(state, key, sid):
+                foreign = set()  # このデバイスで始めたセッション: 手元の結び付きはそのまま
+            drop_foreign_bridge(f, foreign)
+            mine = read_text(f)
+            L = sha(convert_jsonl(mine, to_store))
+            # このデバイスで書いた Remote Control への結び付きは、書き直しても残す
+            own = own_bridge_lines(mine, foreign)
+            if own:
+                local_text += "\n".join(own) + "\n"
             if L == S:
                 state["sessions"][state_key(key, sid)] = S
                 continue
-            if S == B:
+            if B in (S, S_raw):
                 continue  # 手元の方が新しい。push で送る
-            if L != B:
+            if B != L and B != L_raw():
                 # 両方で進んでいる: ストア側を別セッションとして取り込み、手元はそのまま残す
                 fid = str(uuid.uuid5(FORK_NS, sid + S))
                 fork_obj = lambda o, fid=fid, sid=sid: rename_session(to_local(o), sid, fid)
@@ -2216,6 +2323,7 @@ def pull_sessions(cfg, state, key, root, skip=()):
             dst = f
         else:
             dst = claude_dir() / "projects" / encode_project_dir(cwd) / (sid + ".jsonl")
+            state.setdefault("pulled", {})[state_key(key, sid)] = 1
         write_text(dst, local_text)
         copy_session_dir(src.with_suffix(""), dst.with_suffix(""), to_local)
         state["sessions"][state_key(key, sid)] = S
@@ -3525,6 +3633,14 @@ def cmd_open(args):
         target = max(local.items(), key=lambda kv: kv[1][0].stat().st_mtime)[0]
     sid, path, cwd = find_local_session(target)
     title = quick_title(path)
+    # 以前の版で取り込んだセッションに、元のデバイスの Remote Control への結び付きが残っていたら外す
+    # (残っていると、アプリが元の PC のセッションにつなごうとして「Remote Control」になる)
+    if cfg and cwd:
+        key, _root = find_project(cfg, cwd)
+        if key:
+            src = project_store(cfg, key) / "sessions" / (sid + ".jsonl")
+            if stored_exists(src) and pulled_here(load_state(), key, sid) and drop_foreign_bridge(path, bridge_ids(read_stored(src))):
+                print("元のデバイスの Remote Control への結び付きを外しました (このデバイスのセッションとして開きます)。")
     folder = cwd if cwd and Path(cwd).is_dir() else None
     manual = "{}claude --desktop --resume {}".format("cd {}{} ".format(shell_quote(folder), ";" if is_windows() else " &&") if folder else "", sid)
     if args.print_command:
