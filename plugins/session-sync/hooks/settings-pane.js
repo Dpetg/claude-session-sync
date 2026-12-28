@@ -31,6 +31,8 @@ let bandConfirm = false // 共有先から消す前の確認を出している�
 let bandMsg = null // 帯に出す結果 { kind: 'ok' | 'error', text }
 let opening = null // デスクトップアプリで開いているセッションの ID
 let recent // ほかの PC で最近使ったセッション (ccshare recent の結果) / 'loading' / { error }
+const appsMore = new Set() // ほかの PC のアプリの一覧で「もっと見る」を押したデバイス
+const APPS_SHOW = 12
 // 暗号化: ccshare encrypt status --json の結果 / 'loading' / { error }
 let enc = null
 let encBusy = null // 実行中の操作の説明
@@ -333,6 +335,48 @@ async function loadRecent($) {
   } catch (err) {
     recent = { error: String(err.message || err) }
   }
+  $.ui.invalidate('ui.render')
+}
+
+// ほかの PC のセッションの 1 行: 共有先にあれば「取り込んで開く」、まだ無ければ「共有を頼む」
+function otherRow($, { Box, Text, Button }, dev, x) {
+  let state, button
+  if (x.stored) {
+    state = x.behind ? '取り込み済み・新しい続きあり' : x.local ? '取り込み済み' : 'まだ取り込んでいません'
+    if (x.stale) state += ' · アプリでの最新の続きは、' + dev + ' がまだ送っていません'
+    button = Button({ key: 'pullopen-' + x.id, plain: true, label: opening === x.id ? '開いています…' : '取り込んで開く', onPress: () => { void pullAndOpen($, x) } })
+  } else if (x.requested) {
+    state = '共有を頼みました。' + dev + ' が次に同期すると取り込めます'
+  } else {
+    state = dev + ' で共有していません'
+    button = Button({ key: 'request-' + x.id, plain: true, label: opening === x.id ? '頼んでいます…' : '共有を頼む', onPress: () => { void requestShare($, dev, x) } })
+  }
+  const meta = [x.last || '—', x.device || '', x.section ? 'セクション ' + x.section : '', shortKey(x.key), state]
+  return Box({
+    flexDirection: 'row',
+    columnGap: 2,
+    children: [
+      Text({ children: [(x.title || '(題名なし)'), Text({ dimColor: true, children: ['  ' + meta.filter(Boolean).join(' · ')] })] }),
+      ...(button ? [button] : []),
+    ],
+  })
+}
+
+// まだ共有していないセッションの共有を、元のデバイスに頼む (相手が次に同期するときに送る)
+async function requestShare($, dev, x) {
+  if (opening) return
+  opening = x.id
+  status = null
+  $.ui.invalidate('ui.render')
+  try {
+    const r = await ccshare($, ['request', x.id, '--project', x.key, '--device', dev], undefined, 300000)
+    if (r.exitCode !== 0) throw new Error(errorText(r))
+    status = { kind: 'ok', lines: [(x.title || x.id.slice(0, 8)) + ' の共有を ' + dev + ' に頼みました。', dev + ' で Claude Code を使うか、Claude が答えると送られ、ここから取り込めるようになります。'] }
+    x.requested = true
+  } catch (err) {
+    status = { kind: 'error', lines: String(err.message || err).split('\n') }
+  }
+  opening = null
   $.ui.invalidate('ui.render')
 }
 
@@ -981,43 +1025,35 @@ export function register(on) {
     } else if (tab === 'pull') {
       const stored = data.projects.filter((p) => Object.keys(p.devices || {}).length)
       rows.push(Text({ dimColor: true, children: ['共有先にある作業フォルダとセッションを、このデバイスに取り込みます。▸ で開くと、各デバイスでの場所とセッションが並びます (共有したデバイスでデスクトップアプリのセクションに入っていたセッションには、そのセクションの名前も出ます)。取り込み済みのセッションは pull のたびに更新し、まだ取り込んでいないセッションはチェックを付けたものだけを取り込みます。作業フォルダにチェックを付けると、新しいセッションもすべて自動で取り込みます。取り込み済みのセッションは「デスクトップアプリで開く」で、Claude デスクトップアプリから続きを再開できます (アプリ左の一覧に最初から出ている、ほかの PC のセッションは、その PC に Remote Control でつなぐもので、取り込んだコピーではありません)。'] }))
-      // ほかの PC で最近使ったセッション: アプリ左の一覧と同じ題名を探して、ワンクリックで続ける
-      if (stored.length) {
-        rows.push(Text({ bold: true, children: ['ほかの PC で最近使ったセッション'] }))
-        rows.push(Text({ dimColor: true, children: ['アプリ左の一覧に出ている、ほかの PC のセッションと同じ題名のものを選ぶと、このデバイスに取り込んで、このデバイスのセッションとして開きます (元の PC が起きていなくても、最後に送られたところまで続けられます)。'] }))
+      // ほかの PC のアプリの一覧: アプリ左の一覧と同じ題名・同じ並びで出して、ワンクリックで続ける
+      {
         if (recent === undefined) void loadRecent($)
         if (recent === undefined || recent === 'loading') {
+          rows.push(Text({ bold: true, children: ['ほかの PC のセッション'] }))
           rows.push(Progress({ label: '共有先の最新の状態を読み込んでいます…' }))
         } else if (recent.error) {
+          rows.push(Text({ bold: true, children: ['ほかの PC のセッション'] }))
           rows.push(Text({ color: 'error', children: ['読み込めませんでした: ' + recent.error] }))
-        } else if (!recent.sessions.length) {
-          rows.push(Text({ dimColor: true, children: ['ほかの PC で使ったセッションはまだありません。'] }))
         } else {
-          for (const x of recent.sessions) {
-            const state = x.behind ? '取り込み済み・新しい続きあり' : x.local ? '取り込み済み' : 'まだ取り込んでいません'
-            rows.push(
-              Box({
-                flexDirection: 'row',
-                columnGap: 2,
-                children: [
-                  Text({
-                    children: [
-                      (x.title || '(題名なし)'),
-                      Text({ dimColor: true, children: ['  ' + [x.last || '—', x.device || '', shortKey(x.key), state].filter(Boolean).join(' · ')] }),
-                    ],
-                  }),
-                  Button({
-                    key: 'pullopen-' + x.id,
-                    plain: true,
-                    label: opening === x.id ? '開いています…' : '取り込んで開く',
-                    onPress: () => { void pullAndOpen($, x) },
-                  }),
-                ],
-              }),
-            )
+          const apps = recent.apps || []
+          for (const a of apps) {
+            rows.push(Text({ bold: true, children: [a.device + ' のアプリの一覧'] }))
+            rows.push(Text({ dimColor: true, children: ['アプリ左の一覧に出ている ' + a.device + ' のセッションと同じ題名・同じ並びです。「取り込んで開く」で、このデバイスのセッションとして続きから開きます (' + a.device + ' が起きていなくても、最後に送られたところまで続けられます)。'] }))
+            if (!a.sessions.length) rows.push(Text({ dimColor: true, children: ['セッションはありません。'] }))
+            const shown = appsMore.has(a.device) ? a.sessions : a.sessions.slice(0, APPS_SHOW)
+            for (const x of shown) rows.push(otherRow($, { Box, Text, Button }, a.device, x))
+            if (shown.length < a.sessions.length) {
+              rows.push(Button({ key: 'appsmore-' + a.device, plain: true, label: 'もっと見る (あと ' + (a.sessions.length - shown.length) + ' 件)', onPress: () => { appsMore.add(a.device); $.ui.invalidate('ui.render') } }))
+            }
+          }
+          if (recent.sessions.length || !apps.length) {
+            rows.push(Text({ bold: true, children: [apps.length ? 'そのほか、ほかの PC で最近使ったセッション' : 'ほかの PC で最近使ったセッション'] }))
+            if (!apps.length) rows.push(Text({ dimColor: true, children: ['アプリ左の一覧に出ている、ほかの PC のセッションと同じ題名のものを選ぶと、このデバイスに取り込んで開きます。ほかの PC を v0.22.0 以降にすると、その PC のアプリの一覧がそのままの並びで出ます。'] }))
+            if (!recent.sessions.length) rows.push(Text({ dimColor: true, children: ['ほかの PC で使ったセッションはまだありません。'] }))
+            for (const x of recent.sessions) rows.push(otherRow($, { Box, Text, Button }, x.device, { ...x, stored: true }))
           }
         }
-        rows.push(Text({ bold: true, children: ['作業フォルダごと'] }))
+        if (stored.length) rows.push(Text({ bold: true, children: ['作業フォルダごと'] }))
       }
       if (!stored.length) {
         rows.push(Text({ children: ['共有先に作業フォルダがありません。ほかのデバイスで共有すると、ここに並びます。'] }))
