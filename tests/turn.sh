@@ -63,6 +63,20 @@ grep -F "続き 2" "$DB/w1.jsonl" >/dev/null || fail "B に取り込まれてい
 line "$T/B/home/Git/app" w1 "Mac で続けた" 2026-12-02T10:00:00Z >> "$DB/w1.jsonl"
 (cd "$T/B/home/Git/app" && dev B python3 "$S" push) >/dev/null
 dev B python3 "$S" recent --no-fetch | python3 -c "import json,sys;s=json.load(sys.stdin)['sessions'];assert s==[],s" || fail "自分で最後に使ったものが並ぶ"
+# 共有先の git pull に失敗しても、設定画面が読む JSON に警告が混ざらない (警告は stderr へ)
+STA=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['store'])" "$T/A/home/.ccshare/config.json")
+touch "$STA/.git/index.lock"
+dev A python3 "$S" choices > "$T/c.json" 2> "$T/c.err" || { cat "$T/c.err"; fail "choices が失敗"; }
+python3 -c "import json,sys;json.load(open(sys.argv[1]))" "$T/c.json" || { head -3 "$T/c.json"; fail "choices の JSON に警告が混ざる"; }
+grep -F "警告" "$T/c.err" >/dev/null || fail "警告が stderr に出ていない"
+rm -f "$STA/.git/index.lock"
+# 設定画面はいくつも同時に読む: 同時に動かしても git がぶつからない
+for i in 1 2 3 4; do dev A python3 "$S" choices > "$T/p$i.json" 2> "$T/p$i.err" & done; wait
+for i in 1 2 3 4; do
+  python3 -c "import json,sys;json.load(open(sys.argv[1]))" "$T/p$i.json" || fail "同時に読んだ JSON が壊れる"
+  grep -F "警告" "$T/p$i.err" && fail "同時に読むと git が失敗する"
+done
+test ! -e "$T/A/home/.ccshare/store-git.lock" || fail "git の鍵が残っている"
 # A からは、Mac で続けたものとして並び、取り込み済み・新しい続きあり
 dev A python3 "$S" recent | python3 -c "import json,sys;s=json.load(sys.stdin)['sessions'];assert s[0]['device']=='mac' and s[0]['local'] and s[0]['behind'],s" || fail "A から見た recent"
 echo "turn: OK"

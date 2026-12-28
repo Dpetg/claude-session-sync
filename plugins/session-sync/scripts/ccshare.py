@@ -577,6 +577,12 @@ def store_has_remote(st):
 
 
 def store_fetch(cfg):
+    # 設定画面の読み込み (いくつも同時に動く) と、答えるごとの送信がぶつかると git が失敗するので、git の操作は 1 つずつにする
+    with store_lock(wait=GIT_LOCK_WAIT, name="store-git.lock"):
+        return _store_fetch(cfg)
+
+
+def _store_fetch(cfg):
     st = repo_path(cfg)
     if git_store(cfg) and store_has_remote(st):
         if not run(["git", "ls-remote", "--heads", "origin"], cwd=st, check=False).stdout.strip():
@@ -593,7 +599,7 @@ def store_fetch(cfg):
                 sys.exit("ccshare: ストアの git pull で競合しました。{} を確認してから再実行してください:\n{}".format(
                     st, unmerged or r.stderr.strip()))
             if r.returncode != 0:
-                print("警告: ストアの git pull に失敗しました:\n" + r.stderr.strip())
+                print("警告: ストアの git pull に失敗しました:\n" + r.stderr.strip(), file=sys.stderr)
     if store_encryption(cfg):
         decrypt_sync(cfg)
     elif plain_dir().exists():
@@ -639,6 +645,11 @@ def follow_squash(st):
 
 
 def store_commit(cfg, message):
+    with store_lock(wait=GIT_LOCK_WAIT, name="store-git.lock"):
+        return _store_commit(cfg, message)
+
+
+def _store_commit(cfg, message):
     st = repo_path(cfg)
     encrypted = store_encryption(cfg)
     if encrypted:
@@ -3486,6 +3497,15 @@ def apply_changes(cfg, body):
     return msgs
 
 
+JSON_COMMANDS = ("choices", "shared", "recent")
+JSON_OUT = None
+
+
+def print_json(obj, **kw):
+    """JSON を stdout に 1 つだけ出す (ほかの出力は main() が stderr に回している)。"""
+    print(json.dumps(obj, ensure_ascii=False, **kw), file=JSON_OUT or sys.stdout, flush=True)
+
+
 def cmd_choices(args):
     """今の共有の状態を JSON で出す (選択肢を作るため)。--project を付けるとその作業フォルダのセッションの一覧。"""
     cfg = load_config()
@@ -3501,7 +3521,7 @@ def cmd_choices(args):
         out["sessions"] = out["sessions"][: args.limit]
     else:
         out = choices_state(cfg)
-    print(json.dumps(out, ensure_ascii=False, indent=1))
+    print_json(out, indent=1)
 
 
 def cmd_shared(args):
@@ -3509,7 +3529,7 @@ def cmd_shared(args):
     {"setup", "key", "linked", "root": このデバイスのフォルダ, "mode": all/some/none, "on": 共有するか, "stored": 共有先にあるか, "auto"}"""
     cfg = load_json(ccshare_dir() / "config.json", None)
     if not cfg:
-        print(json.dumps({"setup": False}))
+        print_json({"setup": False})
         return
     path = args.project or os.getcwd()
     key, root = find_project(cfg, path)
@@ -3531,7 +3551,7 @@ def cmd_shared(args):
             on = mode == "some" and sid in opts.get("only", {}).get(key, [])
         stored = bool(sid) and stored_exists(project_store(cfg, key) / "sessions" / (sid + ".jsonl"))
         out.update(mode=mode, on=on, stored=stored)
-    print(json.dumps(out, ensure_ascii=False))
+    print_json(out)
 
 
 # ---------------------------------------------------------------- デスクトップアプリで開く
@@ -3877,7 +3897,7 @@ def cmd_update(args):
     info = update_info(force=args.force or not args.check)
     if args.check:
         if args.json:
-            print(json.dumps(info, ensure_ascii=False))
+            print_json(info)
             return
         print("session-sync v{}".format(info["current"]))
         if info.get("legacy"):
@@ -3899,8 +3919,10 @@ def cmd_update(args):
     if not info["update"]:
         msg = ("v{} に更新済みです。/reload-plugins と打つか、開き直すと使われます。".format(info["installed_version"])
                if info.get("installed_version") else "最新です (v{})。".format(info["current"]))
-        print(json.dumps({"updated": False, "version": info.get("installed_version") or info["current"], "message": msg}, ensure_ascii=False)
-              if args.json else msg)
+        if args.json:
+            print_json({"updated": False, "version": info.get("installed_version") or info["current"], "message": msg})
+        else:
+            print(msg)
         return
     claude = claude_command()
     if not claude:
@@ -3922,7 +3944,7 @@ def cmd_update(args):
     if res.get("updateOutcome") not in (None, "updated"):
         msg = res.get("message") or msg
     if args.json:
-        print(json.dumps({"updated": True, "old": old, "new": new, "message": msg}, ensure_ascii=False))
+        print_json({"updated": True, "old": old, "new": new, "message": msg})
     else:
         print(msg)
 
@@ -3978,7 +4000,7 @@ def cmd_migrate(args):
     """旧名 (session-share) のプラグインを外す。データと設定はそのまま。"""
     if not legacy_installs():
         msg = "旧名の session-share は入っていません。"
-        print(json.dumps({"removed": [], "message": msg}, ensure_ascii=False) if args.json else msg)
+        print_json({"removed": [], "message": msg}) if args.json else print(msg)
         return
     claude = claude_command()
     if not claude:
@@ -3991,7 +4013,7 @@ def cmd_migrate(args):
                                      + ["ターミナルで次を実行してください:"]
                                      + ["  claude plugin uninstall {} --scope {}".format(i["id"], i["scope"]) for i in legacy_installs()]))
     msg = "旧名の session-share を外しました。/reload-plugins と打つか、開き直すと反映されます。"
-    print(json.dumps({"removed": [d[0] for d in done], "message": msg}, ensure_ascii=False) if args.json else msg)
+    print_json({"removed": [d[0] for d in done], "message": msg}) if args.json else print(msg)
 
 
 def self_command():
@@ -4042,7 +4064,7 @@ def cmd_encrypt(args):
     if a == "status":
         st = encryption_status(cfg)
         if args.json:
-            print(json.dumps(st, ensure_ascii=False))
+            print_json(st)
             return
         print("暗号化: {}".format("オン" if st["on"] else "オフ"))
         if st["on"]:
@@ -4251,7 +4273,7 @@ def cmd_recent(args):
     cfg = load_config()
     if not args.no_fetch:
         store_fetch(cfg)
-    print(json.dumps({"device": device_id(cfg), "sessions": recent_sessions(cfg, args.limit)}, ensure_ascii=False))
+    print_json({"device": device_id(cfg), "sessions": recent_sessions(cfg, args.limit)})
 
 
 def pull_one(cfg, key, sid, root=None):
@@ -4358,16 +4380,23 @@ def cmd_hook(args):
 TURN_QUIET = int(os.environ.get("CCSHARE_TURN_QUIET") or 20)
 TURN_GAP = int(os.environ.get("CCSHARE_TURN_GAP") or 180)
 LOCK_STALE = 15 * 60
+GIT_LOCK_WAIT = 120
+_held_locks = {}
 
 
 class store_lock:
     """共有先を書き換える処理をデバイスの中で 1 つずつにする (答えるごとの送信と終了時の送信がぶつからないように)。"""
 
-    def __init__(self, wait=0):
-        self.wait, self.path, self.got = wait, ccshare_dir() / "store.lock", False
+    def __init__(self, wait=0, name="store.lock"):
+        self.wait, self.name, self.path, self.got = wait, name, ccshare_dir() / name, False
+        self.nested = False
 
     def __enter__(self):
         import time
+        if _held_locks.get(self.name):  # 同じ処理の中で、もう持っている
+            _held_locks[self.name] += 1
+            self.nested = True
+            return True
         end = time.time() + self.wait
         self.path.parent.mkdir(parents=True, exist_ok=True)
         while True:
@@ -4376,6 +4405,7 @@ class store_lock:
                 os.write(fd, str(os.getpid()).encode())
                 os.close(fd)
                 self.got = True
+                _held_locks[self.name] = 1
                 return True
             except FileExistsError:
                 try:
@@ -4389,7 +4419,11 @@ class store_lock:
             time.sleep(0.5)
 
     def __exit__(self, *exc):
+        if self.nested:
+            _held_locks[self.name] -= 1
+            return False
         if self.got:
+            _held_locks.pop(self.name, None)
             try:
                 self.path.unlink()
             except OSError:
@@ -4550,6 +4584,10 @@ def main():
         except BaseException as e:  # noqa
             print("ccshare: {}".format(e), file=sys.stderr)
         sys.exit(0)
+    if args.cmd in JSON_COMMANDS or getattr(args, "json", False):
+        # 設定画面が読む JSON に、警告などの行が混ざらないようにする (それらは stderr へ)
+        global JSON_OUT
+        JSON_OUT, sys.stdout = sys.stdout, sys.stderr
     try:
         args.fn(args)
     except RuntimeError as e:
