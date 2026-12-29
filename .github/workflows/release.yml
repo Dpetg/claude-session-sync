@@ -1,0 +1,31 @@
+# main で plugin.json の版が上がったら、その版のタグと GitHub のリリースを作る (本文は CHANGELOG から)
+name: release
+on:
+  push:
+    branches: [main]
+    paths:
+      - plugins/session-sync/.claude-plugin/plugin.json
+      - CHANGELOG.md
+      - CHANGELOG.ja.md
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python tests/test_changelog.py
+      - name: Create the tag and release if this version has none yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver=$(python -c 'import json;print(json.load(open("plugins/session-sync/.claude-plugin/plugin.json"))["version"])')
+          if gh release view "v$ver" >/dev/null 2>&1; then
+            echo "v$ver already released"; exit 0
+          fi
+          python .github/scripts/release_notes.py "$ver" > notes.md
+          gh release create "v$ver" --target "$GITHUB_SHA" --title "v$ver" --notes-file notes.md
