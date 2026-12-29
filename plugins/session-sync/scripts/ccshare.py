@@ -1992,6 +1992,10 @@ def push_project(cfg, state, key, root):
             lines += mcp_lines(mn2, [], mc2, "この作業フォルダ", pushed=True)
         except RuntimeError as e:
             lines.append("  " + str(e))
+    try:
+        publish_active(cfg, key, root)
+    except Exception as e:  # noqa: 知らせられなくても、送るのは止めない
+        print("ccshare: 開いているセッションを共有先に書けませんでした: {}".format(e), file=sys.stderr)
     return lines
 
 
@@ -2320,6 +2324,7 @@ def pull_sessions(cfg, state, key, root, skip=()):
         dst = claude_dir() / "projects" / encode_project_dir(first_cwd_from_text(text) or root) / (fid + ".jsonl")
         write_text(dst, text)
         state["sessions"][state_key(key, fid)] = "conflict-copy"
+        state.setdefault("forks", {})[state_key(key, fid)] = {"of": sid, "at": now()}
         forks.append((sid, fid))
     for sid, src in sorted(stored_sessions(st).items()):
         if sid in skip:
@@ -2361,6 +2366,7 @@ def pull_sessions(cfg, state, key, root, skip=()):
                 write_text(dst, convert_jsonl(stored, fork_obj))
                 copy_session_dir(src.with_suffix(""), dst.with_suffix(""), fork_obj)
                 state["sessions"][state_key(key, sid)] = S
+                state.setdefault("forks", {})[state_key(key, fid)] = {"of": sid, "at": now()}
                 forks.append((sid, fid))
                 continue
             dst = f
@@ -2816,6 +2822,8 @@ def cmd_status(args):
         ex = len(sessions.get(key, ()))
         print("  {} -> {} (ローカル {} 件 / 共有先 {} 件, {}{})".format(
             key, root, len(local_sessions(root)), n, human(dir_size(sd)), ", 除外 {} 件".format(ex) if ex else ""))
+        for sid, hits in sorted(others_active(cfg, key).items()):
+            print("    {} は {} で開いたまま (最後の応答 {})".format(sid[:8], hits[0][0], ago(hits[0][1])))
 
 
 ITEM_DESC = {"plans": "プランモードのプラン", "file-history": "編集前のスナップショット (チェックポイントの復元)",
@@ -3244,6 +3252,7 @@ def session_list(cfg, key, root=None):
     only = set(opts.get("only", {}).get(key, []))
     pick = pull_pick(cfg, key)
     names = stored_sections(cfg, key)
+    busy = others_active(cfg, key)
     rows = []
     for sid in set(local) | set(stored) | excluded | only:
         lp = local.get(sid, (None,))[0]
@@ -3261,6 +3270,7 @@ def session_list(cfg, key, root=None):
             "pick": lp is not None or (pick is not None and sid in pick) or (pick is None and key in cfg.get("projects", {})),
             "size": human(lp.stat().st_size if lp else stored_size(sp)) if src else "",
             "section": (section_name(sid) if lp is not None else None) or names.get(sid),
+            "active": {"device": busy[sid][0][0], "ago": ago(busy[sid][0][1])} if sid in busy else None,
         })
     rows.sort(key=lambda r: r["last"], reverse=True)
     linked = key in cfg.get("projects", {})
@@ -3708,6 +3718,13 @@ def cmd_open(args):
             src = project_store(cfg, key) / "sessions" / (sid + ".jsonl")
             if stored_exists(src) and pulled_here(load_state(), key, sid) and drop_foreign_bridge(path, bridge_ids(read_stored(src))):
                 print("元のデバイスの Remote Control への結び付きを外しました (このデバイスのセッションとして開きます)。")
+            # 開く前に知らせる: ほかのデバイスで開いたまま / 共有先にもっと新しい続きがある (開くのは止めない)
+            w = active_warning(cfg, key, sid, title)
+            if w:
+                print("注意: " + w)
+            w = None if args.pull else behind_warning(cfg, key, sid, path)
+            if w:
+                print("注意: " + w.replace("/session-sync:pull か設定画面の「取り込んで開く」", "--pull --project {} を付けて".format(key)))
     folder = cwd if cwd and Path(cwd).is_dir() else None
     manual = "{}claude --desktop --resume {}".format("cd {}{} ".format(shell_quote(folder), ";" if is_windows() else " &&") if folder else "", sid)
     if args.print_command:
@@ -4264,7 +4281,7 @@ def recent_sessions(cfg, limit=8):
     rows.sort(key=lambda r: r["last"], reverse=True)
     # このデバイスで最後に使ったものは「ほかの PC のセッション」ではないので外す
     rows = [r for r in rows if r["device"] != me][:limit]
-    local_by_key = {}
+    local_by_key, active_cache = {}, {}
     for r in rows:
         root = cfg.get("projects", {}).get(r["key"])
         if r["key"] not in local_by_key:
@@ -4276,6 +4293,7 @@ def recent_sessions(cfg, limit=8):
         r["behind"] = lp is not None and (tail_time(lp) or "") < r["last"]
         r["root"] = root
         r["suggest"] = None if root else suggest_root(cfg, r["key"])
+        r["active"] = active_info(cfg, r["key"], r["id"], active_cache)
     return rows
 
 
@@ -4392,7 +4410,7 @@ def desktop_lists(cfg, limit=30):
     行: {"id", "key", "title", "last", "section", "stored": 共有先にあるか, "local", "behind", "root", "suggest", "requested"}"""
     d = store_path(cfg) / "desktop"
     me = safe_key(device_id(cfg))
-    out, local_by_key = [], {}
+    out, local_by_key, active_cache = [], {}, {}
     for f in sorted(d.glob("*.json")) if d.is_dir() else ():
         if f.stem == me:
             continue
@@ -4421,7 +4439,8 @@ def desktop_lists(cfg, limit=30):
                          # アプリでは使ったのに、共有先にはまだその続きが無い (元の PC が次に送るまで)
                          "stale": stored and bool(x.get("last")) and last_stored[:16] < str(x.get("last"))[:16],
                          "root": root, "suggest": None if root else suggest_root(cfg, key),
-                         "requested": not stored and (key, sid) in asked})
+                         "requested": not stored and (key, sid) in asked,
+                         "active": active_info(cfg, key, sid, active_cache) if stored else None})
         out.append({"device": dev, "at": v.get("at"), "sessions": rows})
     out.sort(key=lambda a: max([x["last"] for x in a["sessions"]] or [""]), reverse=True)
     return out
@@ -4533,6 +4552,26 @@ def cmd_hook(args):
     if not cfg or not cfg.get("auto"):
         return
     cwd = data.get("cwd") or os.getcwd()
+    sid = data.get("session_id")
+    try:
+        note_active(sid, cwd, on=args.event != "end")
+    except Exception as e:  # noqa
+        print("ccshare: {}".format(e), file=sys.stderr)
+    if args.event == "prompt":
+        out, sys.stdout = sys.stdout, sys.stderr
+        try:
+            msg = prompt_check(cfg, cwd, sid, data.get("transcript_path"))
+        except BaseException as e:  # noqa: 確かめられなくても、依頼は止めない
+            print("ccshare: {}".format(e), file=sys.stderr)
+            msg = None
+        finally:
+            sys.stdout = out
+        if msg:
+            out.write(json.dumps({"systemMessage": "session-sync: 注意: " + msg, "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": "session-sync からの注意 (作業を始める前に、まず利用者に伝えて、ここで続けるかを確かめてください): " + msg}},
+                ensure_ascii=False) + "\n")
+        return
     if args.event == "turn":
         if cfg.get("turn_push", True):
             out, sys.stdout = sys.stdout, sys.stderr  # バックグラウンドのフック: Claude には何も渡さない
@@ -4554,11 +4593,20 @@ def cmd_hook(args):
             pull_settings(cfg)
             state["settings_base"] = config_hash(cfg)
             print("\n".join(sync_user_mcp(cfg, state, push=False)))
-            lines, n = pull_project(cfg, state, key, root, skip={data.get("session_id")})
+            lines, n = pull_project(cfg, state, key, root, skip={sid})
             save_state(state)
             print("\n".join(lines))
+            msgs = []
             if n:
-                out.write("session-sync: 他のデバイスのセッション・メモリを {} 件取り込みました (/session-sync:list で一覧)。\n".format(n))
+                msgs.append("session-sync: 他のデバイスのセッション・メモリを {} 件取り込みました (/session-sync:list で一覧)。".format(n))
+            warns = start_warnings(cfg, key, root, sid, data.get("transcript_path"))
+            if warns:
+                # 利用者に見せる (systemMessage) と同時に、Claude にも伝える
+                text = "\n".join("session-sync: 注意: " + w for w in warns)
+                out.write(json.dumps({"systemMessage": text, "hookSpecificOutput": {
+                    "hookEventName": "SessionStart", "additionalContext": "\n".join(msgs + [text])}}, ensure_ascii=False) + "\n")
+            elif msgs:
+                out.write("\n".join(msgs) + "\n")
         else:
             with store_lock(wait=50) as got:
                 if not got:
@@ -4572,6 +4620,604 @@ def cmd_hook(args):
         print("ccshare: {}".format(e), file=sys.stderr)
     finally:
         sys.stdout = out
+
+
+# ---------------------------------------------------------------- 同時作業の警告
+# 各デバイスは、開いているセッションを手元の ~/.ccshare/active.json に書く (起動・答えるたびのフック。終了で消す)。
+# 送るときに、そのうち共有しているものを共有先の projects/<キー>/active/<デバイス>.json に書く。
+# ほかのデバイスで同じセッションを開く前 (起動時のフック・open・設定画面) に、それを見て知らせる。
+# 最後の応答から ACTIVE_HOURS 時間たったものは、閉じ忘れ (スリープなど) とみなして数えない。
+
+ACTIVE_HOURS = float(os.environ.get("CCSHARE_ACTIVE_HOURS") or 12)
+
+
+def epoch():
+    import time
+    return time.time()
+
+
+def fresh_active(d):
+    limit = epoch() - ACTIVE_HOURS * 3600
+    return {k: v for k, v in (d.items() if isinstance(d, dict) else ())
+            if isinstance(v, dict) and isinstance(v.get("ts"), (int, float)) and v["ts"] >= limit}
+
+
+def note_active(sid, cwd=None, on=True):
+    """このデバイスで開いている (on) / 閉じた セッションを手元に記録する (フックから)。"""
+    if not sid:
+        return
+    p = ccshare_dir() / "active.json"
+    d = fresh_active(load_json(p, {}))
+    if on:
+        d[sid] = {"cwd": cwd or (d.get(sid) or {}).get("cwd"), "ts": epoch()}
+    elif sid in d:
+        del d[sid]
+    elif not p.exists():
+        return
+    save_json(p, d)
+
+
+def local_active():
+    return fresh_active(load_json(ccshare_dir() / "active.json", {}))
+
+
+def publish_active(cfg, key, root):
+    """このデバイスで開いている、共有しているセッションを共有先に書く (送るたびに書き直す)。"""
+    f = project_store(cfg, key) / "active" / (safe_key(device_id(cfg)) + ".json")
+    st = project_store(cfg, key) / "sessions"
+    mine = {}
+    for sid, v in local_active().items():
+        cwd = v.get("cwd")
+        if cwd and root and (under(cwd, root) or under(os.path.realpath(cwd), root)) and stored_exists(st / (sid + ".jsonl")):
+            mine[sid] = {"ts": round(v["ts"]),
+                         "at": datetime.datetime.fromtimestamp(v["ts"], datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")}
+    old = load_json(f, None)
+    if mine:
+        if {k: v["ts"] for k, v in mine.items()} != {k: (v or {}).get("ts") for k, v in (old or {}).items()}:
+            save_json(f, dict(sorted(mine.items())))
+    elif f.exists():
+        f.unlink()
+
+
+def others_active(cfg, key):
+    """ほかのデバイスで開いているセッション: {ID: [(デバイス名, 最後の応答の UNIX 時刻)]} (新しい順)"""
+    d = project_store(cfg, key) / "active"
+    me = safe_key(device_id(cfg)) + ".json"
+    out = {}
+    for f in sorted(d.glob("*.json")) if d.is_dir() else ():
+        if f.name == me:
+            continue
+        for sid, v in fresh_active(load_json(f, {})).items():
+            out.setdefault(sid, []).append((f.stem, v["ts"]))
+    for v in out.values():
+        v.sort(key=lambda x: -x[1])
+    return out
+
+
+def ago(ts):
+    m = max(0, int((epoch() - ts) // 60))
+    if m < 1:
+        return "たった今"
+    if m < 60:
+        return "{} 分前".format(m)
+    return "{} 時間前".format(m // 60)
+
+
+def active_info(cfg, key, sid, cache=None):
+    """設定画面用: ほかのデバイスで開いていれば {"device", "ago"}、なければ None"""
+    if cache is None:
+        cache = {}
+    if key not in cache:
+        cache[key] = others_active(cfg, key)
+    hit = cache[key].get(sid)
+    return {"device": hit[0][0], "ago": ago(hit[0][1])} if hit else None
+
+
+def active_warning(cfg, key, sid, title=None):
+    hit = others_active(cfg, key).get(sid)
+    if not hit:
+        return None
+    dev, ts = hit[0]
+    return ("{}は、{} で開いたままです (最後の応答は {})。両方で続けると、次の同期でセッションが 2 つに分かれます。"
+            "どちらか一方だけで続けてください (ここで続けるなら、{} ではこのセッションに書き込まないでください)。"
+            "分かれたときは /session-sync:compare で比べて、残すほうを選べます。").format(
+                "「{}」".format(title) if title else "このセッション", dev, ago(ts), dev)
+
+
+def behind_warning(cfg, key, sid, local_path):
+    """共有先の方が新しい続きを持っている (ほかの PC で続けた分を、まだ取り込んでいない)。"""
+    sf = project_store(cfg, key) / "sessions" / (sid + ".jsonl")
+    if not stored_exists(sf) or not local_path:
+        return None
+    theirs, mine = tail_time(sf), tail_time(Path(local_path))
+    if theirs and mine and theirs > mine:
+        who = last_pushers(cfg, key).get(sid, (None, None))[0]
+        return ("{}で、このセッションの新しい続き ({} まで) が共有先にあります。いったん閉じて、"
+                "/session-sync:pull か設定画面の「取り込んで開く」のあとで開き直すと、続きから再開できます "
+                "(このまま続けると、セッションが 2 つに分かれます)。").format(
+                    "{} ".format(who) if who and who != safe_key(device_id(cfg)) else "ほかの PC ", theirs)
+    return None
+
+
+def cmd_active(args):
+    """ほかのデバイスで開いているセッションの一覧。"""
+    cfg = load_config()
+    if not args.no_fetch:
+        store_fetch(cfg)
+    rows = []
+    pdir = store_path(cfg) / "projects"
+    for d in sorted(pdir.iterdir()) if pdir.is_dir() else ():
+        info = load_json(d / "project.json", None)
+        if not isinstance(info, dict) or not info.get("key"):
+            continue
+        key = info["key"]
+        for sid, hits in others_active(cfg, key).items():
+            sf = d / "sessions" / (sid + ".jsonl")
+            for dev, ts in hits:
+                rows.append({"key": key, "id": sid, "device": dev, "ago": ago(ts), "ts": ts,
+                             "title": quick_title(sf) if stored_exists(sf) else ""})
+    rows.sort(key=lambda r: -r["ts"])
+    if args.json:
+        print_json({"device": device_id(cfg), "sessions": rows})
+        return
+    if not rows:
+        print("ほかのデバイスで開いているセッションはありません。")
+        print("(各デバイスで自動同期をオンにしていると、Claude が答えるたびに知らせ合います)")
+        return
+    print("ほかのデバイスで開いているセッション:")
+    for r in rows:
+        print("  {}  {} で開いたまま (最後の応答 {})  {}  {}".format(r["id"][:8], r["device"], r["ago"], r["title"] or "(題名なし)", r["key"]))
+    print("同じセッションを両方で続けると、2 つに分かれます。元のデバイスで閉じてから続けてください。")
+
+
+def start_warnings(cfg, key, root, sid, transcript=None):
+    """セッションを開いたときの注意: ほかのデバイスで開いたまま / 共有先にもっと新しい続きがある"""
+    if not sid:
+        return []
+    local = transcript if transcript and Path(transcript).exists() else (local_sessions(root).get(sid, (None,))[0] if root else None)
+    title = quick_title(Path(local)) if local else None
+    return [w for w in (active_warning(cfg, key, sid, title), behind_warning(cfg, key, sid, local)) if w]
+
+
+PROMPT_FETCH_GAP = int(os.environ.get("CCSHARE_PROMPT_FETCH_GAP") or 120)
+
+
+def prompt_check(cfg, cwd, sid, transcript=None):
+    """依頼を送ったとき (UserPromptSubmit): このセッションの続きを、ほかのデバイスで書いていないか。
+    しばらく共有先を見ていなければ取ってくる (ほかの送信の途中なら、手元のコピーで確かめる)。同じ続きについては 1 回だけ知らせる。"""
+    if not sid:
+        return None
+    key, root = find_project(cfg, cwd)
+    if not key or not stored_exists(project_store(cfg, key) / "sessions" / (sid + ".jsonl")):
+        return None
+    mark = ccshare_dir() / "prompt-check.json"
+    seen = load_json(mark, {})
+    seen = seen if isinstance(seen, dict) else {}
+    if epoch() - seen.get("_fetched", 0) > PROMPT_FETCH_GAP:
+        with store_lock(wait=3, name="store-git.lock") as got:
+            if got:
+                _store_fetch(cfg)
+                seen["_fetched"] = epoch()
+    local = transcript if transcript and Path(transcript).exists() else (local_sessions(root).get(sid, (None,))[0] if root else None)
+    if not local:
+        return None
+    sf = project_store(cfg, key) / "sessions" / (sid + ".jsonl")
+    theirs = tail_time(sf)
+    msg = behind_warning(cfg, key, sid, local)
+    if not msg:
+        hit = others_active(cfg, key).get(sid)
+        if hit and hit[0][1] > Path(local).stat().st_mtime:
+            theirs = "active:{}:{}".format(hit[0][0], round(hit[0][1]))
+            msg = active_warning(cfg, key, sid)
+    if msg:
+        msg = msg.replace("いったん閉じて、", "ここで続けずに、いったん閉じて、")
+    if not msg or seen.get(sid) == theirs:
+        save_json(mark, seen)
+        return None
+    seen[sid] = theirs
+    save_json(mark, seen)
+    return msg
+
+
+# ---------------------------------------------------------------- 本文の検索
+# このデバイスのセッションと、共有先にある (まだ取り込んでいない) セッションの本文から探す。
+# 探すのは依頼と Claude の答えの文章 (--tools でツールの入出力も)。語を空白で区切ると、すべてを含むセッションを探す。
+
+def entry_texts(d, tools=False):
+    """jsonl の 1 行から、本文の文章を [(役割, 文)] で取り出す。"""
+    if not isinstance(d, dict) or d.get("type") not in ("user", "assistant") or d.get("isMeta"):
+        return []
+    c = (d.get("message") or {}).get("content")
+    role = d["type"]
+    if isinstance(c, str):
+        return [(role, c)]
+    out = []
+    for b in c if isinstance(c, list) else ():
+        if not isinstance(b, dict):
+            continue
+        if b.get("type") == "text" and isinstance(b.get("text"), str):
+            out.append((role, b["text"]))
+        elif tools and b.get("type") == "tool_use":
+            out.append(("tool", json.dumps(b.get("input"), ensure_ascii=False)))
+        elif tools and b.get("type") == "tool_result":
+            r = b.get("content")
+            if isinstance(r, list):
+                r = "\n".join(x.get("text", "") for x in r if isinstance(x, dict))
+            if isinstance(r, str):
+                out.append(("tool", r))
+    return out
+
+
+def snippet(text, term, width=60):
+    t = " ".join(text.split())
+    i = t.lower().find(term)
+    if i < 0:
+        return t[:width * 2]
+    s = max(0, i - width // 2)
+    return ("…" if s else "") + t[s:i + len(term) + width] + ("…" if i + len(term) + width < len(t) else "")
+
+
+def search_text(text, terms, tools=False):
+    """本文に terms をすべて含めば (当てはまったメッセージの数, 抜き出し) を、含まなければ None を返す。"""
+    low = text.lower()
+    if not all(t in low for t in terms):
+        return None  # 早く外す (JSON のエスケープで見落とすことはあるが、本文は UTF-8 のまま書かれている)
+    found, hits, snip = set(), 0, None
+    for line in text.splitlines():
+        ll = line.lower()
+        if not any(t in ll for t in terms):
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        for role, s in entry_texts(d, tools):
+            sl = s.lower()
+            got = [t for t in terms if t in sl]
+            if not got:
+                continue
+            hits += 1
+            found |= set(got)
+            if snip is None or (role == "user" and snip[0] != "user"):
+                snip = (role, snippet(s, got[0]))
+    if found != set(terms):
+        return None
+    return hits, snip
+
+
+def search_sessions(cfg, query, limit=20, project=None, tools=False, local_only=False):
+    terms = [t.lower() for t in query.split() if t.strip()]
+    if not terms:
+        raise RuntimeError("探す言葉を指定してください。")
+    rows, seen = [], set()
+    roots = dict((cfg or {}).get("projects", {}))
+    pdir = claude_dir() / "projects"
+    keys_for = {}
+    for d in sorted(pdir.iterdir()) if pdir.is_dir() else ():
+        if not d.is_dir():
+            continue
+        for f in d.glob("*.jsonl"):
+            cwd = first_cwd(f)
+            key = None
+            if cwd and cfg:
+                if cwd not in keys_for:
+                    keys_for[cwd] = find_project(cfg, cwd)[0]
+                key = keys_for[cwd]
+            if project and key != project and not (cwd and under(cwd, project)):
+                continue
+            try:
+                hit = search_text(read_text(f), terms, tools)
+            except OSError:
+                continue
+            seen.add(f.stem)
+            if hit:
+                rows.append({"id": f.stem, "key": key, "cwd": cwd, "title": quick_title(f), "last": tail_time(f),
+                             "local": True, "device": None, "hits": hit[0],
+                             "role": hit[1][0] if hit[1] else None, "snippet": hit[1][1] if hit[1] else ""})
+    spdir = store_path(cfg) / "projects" if cfg and not local_only else None
+    for d in sorted(spdir.iterdir()) if spdir and spdir.is_dir() else ():
+        info = load_json(d / "project.json", None)
+        if not isinstance(info, dict) or not info.get("key"):
+            continue
+        key = info["key"]
+        if project and key != project:
+            continue
+        who = None
+        for sid, f in sorted(stored_sessions(d / "sessions").items()):
+            if sid in seen:
+                continue
+            hit = search_text(read_stored(f), terms, tools)
+            if not hit:
+                continue
+            if who is None:
+                who = last_pushers(cfg, key)
+            root = roots.get(key)
+            rows.append({"id": sid, "key": key, "cwd": None, "title": quick_title(f), "last": tail_time(f),
+                         "local": False, "device": who.get(sid, (None,))[0], "hits": hit[0],
+                         "role": hit[1][0] if hit[1] else None, "snippet": hit[1][1] if hit[1] else "",
+                         "root": root, "suggest": None if root else suggest_root(cfg, key)})
+    rows.sort(key=lambda r: r["last"] or "", reverse=True)
+    return rows[:limit], len(rows)
+
+
+def cmd_search(args):
+    """セッションの本文を探す。"""
+    cfg = load_json(ccshare_dir() / "config.json", None)
+    if cfg and not args.local and not args.no_fetch:
+        store_fetch(cfg)
+    query = " ".join(args.query)
+    rows, total = search_sessions(cfg, query, args.limit, args.project, args.tools, args.local)
+    if args.json:
+        print_json({"query": query, "total": total, "sessions": rows})
+        return
+    if not rows:
+        print("「{}」を含むセッションは見つかりませんでした。".format(query))
+        if not args.tools:
+            print("(ツールの入出力も探すには --tools を付けてください)")
+        return
+    print("「{}」を含むセッション: {} 件{}".format(query, total, " (新しい {} 件を表示)".format(len(rows)) if total > len(rows) else ""))
+    role = {"user": "依頼", "assistant": "答え", "tool": "ツール"}
+    for r in rows:
+        where = "このデバイス" if r["local"] else "共有先" + (" ({})".format(r["device"]) if r["device"] else "")
+        print("  {}  {}  {}".format(r["last"] or "—", r["id"][:8], r["title"] or "(題名なし)"))
+        print("      {} · {} · {} 件".format(where, r["key"] or r["cwd"] or "", r["hits"]))
+        if r["snippet"]:
+            print("      {}: {}".format(role.get(r["role"], ""), r["snippet"]))
+    print("開く: /session-sync:open <ID> (共有先だけにあるものは --pull --project <キー> を付ける)")
+
+
+# ---------------------------------------------------------------- 分かれたセッションの比較
+# 両方の PC で同じセッションを続けると、取り込むときに相手側の版を別の ID で置く (pull_sessions)。
+# 分かれた版は、分かれる前のメッセージの uuid を同じ順で持っているので、最初のメッセージの uuid でまとめて見つける
+# (以前の版で分かれたものも見つかる)。どこから違うかを出し、残すほうを選ぶと、ほかの版は手元のごみ箱
+# (~/.ccshare/trash) に移して共有先からも外す (ほかのデバイスの手元のコピーは消さない)。
+
+def message_entries(path):
+    """[(uuid, 役割, 時刻, 本文の要約)]"""
+    out = []
+    try:
+        text = read_text(path)
+    except OSError:
+        return out
+    for line in text.splitlines():
+        if '"uuid"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict) or d.get("type") not in ("user", "assistant") or not d.get("uuid") or d.get("isSidechain"):
+            continue
+        texts = [s for _r, s in entry_texts(d)]
+        out.append((d["uuid"], d["type"], str(d.get("timestamp") or "")[:16].replace("T", " "),
+                    " ".join(" ".join(texts).split())[:120]))
+    return out
+
+
+def first_message_uuid(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for i, line in enumerate(fh):
+                if '"uuid"' in line and ('"type":"user"' in line or '"type":"assistant"' in line or '"type": "user"' in line):
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    if d.get("type") in ("user", "assistant") and d.get("uuid") and not d.get("isSidechain"):
+                        return d["uuid"]
+                if i > 400:
+                    break
+    except OSError:
+        pass
+    return None
+
+
+def fork_groups(cfg=None, project=None):
+    """このデバイスの、分かれたセッションのまとまり: [[(ID, パス, cwd), ...]] (2 つ以上)"""
+    pdir = claude_dir() / "projects"
+    by = {}
+    for d in sorted(pdir.iterdir()) if pdir.is_dir() else ():
+        if not d.is_dir():
+            continue
+        for f in d.glob("*.jsonl"):
+            u = first_message_uuid(f)
+            if not u:
+                continue
+            cwd = first_cwd(f)
+            if project and cfg:
+                key = find_project(cfg, cwd)[0] if cwd else None
+                if key != project and not (cwd and under(cwd, project)):
+                    continue
+            by.setdefault(u, {})
+            prev = by[u].get(f.stem)
+            if not prev or f.stat().st_mtime > prev[0].stat().st_mtime:
+                by[u][f.stem] = (f, cwd)
+    groups = []
+    for u, m in by.items():
+        if len(m) >= 2:
+            groups.append(sorted(((sid, f, cwd) for sid, (f, cwd) in m.items()),
+                                 key=lambda x: x[1].stat().st_mtime, reverse=True))
+    groups.sort(key=lambda g: g[0][1].stat().st_mtime, reverse=True)
+    return groups
+
+
+def fork_origin(cfg, state, key, sid):
+    """この版の出どころの説明"""
+    f = (state.get("forks") or {}).get(state_key(key, sid)) if key else None
+    if f:
+        return "{} の別の版 (共有先から取り込んだもの、{})".format(f.get("of", "")[:8], (f.get("at") or "")[:16].replace("T", " "))
+    if key and state.get("pulled", {}).get(state_key(key, sid)):
+        return "共有先から取り込んだもの"
+    return None
+
+
+def compare_group(cfg, state, group):
+    """まとまりの比較: {"title", "common", "last_common", "sessions": [...]}"""
+    entries = {sid: message_entries(f) for sid, f, _cwd in group}
+    seqs = list(entries.values())
+    n = 0
+    while all(len(s) > n for s in seqs) and len({s[n][0] for s in seqs}) == 1:
+        n += 1
+    first = seqs[0]
+    last_common = first[n - 1] if n else None
+    cache, pushers = {}, {}
+    out = []
+    for sid, f, cwd in group:
+        es = entries[sid]
+        rest = es[n:]
+        key = find_project(cfg, cwd)[0] if cfg and cwd else None
+        if key and key not in pushers:
+            pushers[key] = last_pushers(cfg, key)
+        sf = project_store(cfg, key) / "sessions" / (sid + ".jsonl") if key else None
+        out.append({
+            "id": sid, "key": key, "cwd": cwd, "title": quick_title(f), "last": tail_time(f) or (es[-1][2] if es else ""),
+            "messages": len(es), "after": len(rest),
+            "prompts": [e[3] for e in rest if e[1] == "user" and e[3]][:3],
+            "last_text": next((e[3] for e in reversed(rest) if e[1] == "assistant" and e[3]), ""),
+            "shared": bool(sf and stored_exists(sf)),
+            "pushed_by": (pushers.get(key) or {}).get(sid, (None,))[0],
+            "origin": (fork_origin(cfg, state, key, sid) if cfg else None),
+            "active": (active_info(cfg, key, sid, cache) if key else None),
+            "open_here": sid in local_active(),
+        })
+    # 相手側の版の元になった ID は「このデバイスで続けた版」
+    bases = {(state.get("forks") or {}).get(state_key(s["key"], s["id"]), {}).get("of") for s in out if s["key"]}
+    for s in out:
+        if s["id"] in bases:
+            s["origin"] = "このデバイスで続けた版"
+    return {"title": out[0]["title"], "common": n,
+            "last_common": {"role": last_common[1], "at": last_common[2], "text": last_common[3]} if last_common else None,
+            "sessions": out}
+
+
+def move_to_trash(f, stamp):
+    dst = ccshare_dir() / "trash" / stamp / f.parent.name
+    dst.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(f), str(dst / f.name))
+    side = f.with_suffix("")
+    if side.is_dir():
+        shutil.move(str(side), str(dst / side.name))
+    return dst / f.name
+
+
+def keep_fork(cfg, group, keep, force=False):
+    """keep を残し、まとまりのほかの版を手元のごみ箱に移して、共有先からも外す。戻り値: 表示用の行"""
+    ids = [sid for sid, _f, _c in group]
+    if keep not in ids:
+        raise RuntimeError("{} はこのまとまりにありません ({})。".format(keep, ", ".join(ids)))
+    here = local_active()
+    busy = [sid for sid in ids if sid != keep and sid in here]
+    if busy and not force:
+        raise RuntimeError("{} は、このデバイスで開いているかもしれません (最後の応答 {})。閉じてから、もう一度実行してください "
+                           "(開いていないなら --force を付けます)。".format(busy[0], ago(here[busy[0]]["ts"])))
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    lines, purged = [], set()
+    for sid, f, cwd in group:
+        if sid == keep:
+            continue
+        key = find_project(cfg, cwd)[0] if cfg and cwd else None
+        if key and not force:
+            hit = others_active(cfg, key).get(sid)
+            if hit:
+                raise RuntimeError("{} は {} で開いたままです (最後の応答 {})。{} で閉じてから、もう一度実行してください "
+                                   "(閉じ忘れなら --force を付けます)。".format(sid, hit[0][0], ago(hit[0][1]), hit[0][0]))
+        orig = f
+        moved = move_to_trash(f, stamp)
+        lines.append("{} を手元のごみ箱に移しました: {}".format(sid, moved))
+        lines.append("  元に戻すには、このファイル{}を {} に戻してください。".format(
+            " (と同じ名前のフォルダ)" if moved.with_suffix("").is_dir() else "", orig.parent))
+        if key:
+            pd = project_store(cfg, key)
+            if purge_session(cfg, key, sid):
+                purged.add(key)
+                lines.append("  共有先からも外しました。")
+            # ほかのデバイスに残る手元のコピーを、また送り返さないようにする (prune と同じ印)
+            pruned = load_json(pd / "pruned.json", {})
+            pruned[sid] = now()
+            save_json(pd / "pruned.json", pruned)
+            purged.add(key)
+    lines.append("残したセッション: {}".format(keep))
+    if purged and cfg:
+        store_commit(cfg, "ccshare: keep fork {} from {} at {}".format(keep[:8], device_id(cfg), now()))
+        lines.append("ほかのデバイスの手元のコピーは消しませんが、そのデバイスで続けない限り、もう共有しません。")
+    return lines
+
+
+def find_group(groups, target):
+    hits = [g for g in groups if any(sid == target for sid, _f, _c in g)]
+    if not hits:
+        hits = [g for g in groups if any(sid.startswith(target) for sid, _f, _c in g)]
+    if not hits:
+        raise RuntimeError("{} は、分かれたセッションの中にありません (/session-sync:compare で一覧できます)。".format(target))
+    if len(hits) > 1:
+        raise RuntimeError("{} に当てはまるまとまりが複数あります。ID をもっと長く指定してください。".format(target))
+    return hits[0]
+
+
+def full_id(group, target):
+    ids = [sid for sid, _f, _c in group]
+    if target in ids:
+        return target
+    hits = [i for i in ids if i.startswith(target)]
+    if len(hits) != 1:
+        raise RuntimeError("{} に当てはまる版が{}。({})".format(target, "ありません" if not hits else "複数あります", ", ".join(ids)))
+    return hits[0]
+
+
+def print_compare(c):
+    print("「{}」: {} 個の版に分かれています".format(c["title"] or "(題名なし)", len(c["sessions"])))
+    lc = c["last_common"]
+    if lc:
+        print("  共通: 最初から {} 件のメッセージ (分かれる直前: {} {} 「{}」)".format(
+            c["common"], lc["at"], "依頼" if lc["role"] == "user" else "答え", lc["text"][:60]))
+    else:
+        print("  共通のメッセージはありません")
+    for s in c["sessions"]:
+        notes = [n for n in (s["origin"], "共有先から送ったデバイス: " + s["pushed_by"] if s["pushed_by"] else None,
+                              "{} で開いたまま ({})".format(s["active"]["device"], s["active"]["ago"]) if s["active"] else None,
+                              "このデバイスで開いているかもしれません" if s["open_here"] else None) if n]
+        print("  - {}  最後 {} · 分かれてから {} 件{}".format(s["id"], s["last"] or "—", s["after"],
+                                                       " · " + " · ".join(notes) if notes else ""))
+        for p in s["prompts"]:
+            print("      依頼: {}".format(p[:80]))
+        if s["last_text"]:
+            print("      最後の答え: {}".format(s["last_text"][:80]))
+
+
+def cmd_compare(args):
+    """分かれたセッションを比べ、残すほうを選ぶ。"""
+    cfg = load_json(ccshare_dir() / "config.json", None)
+    if cfg and args.keep and not args.json:
+        store_fetch(cfg)
+    state = load_state()
+    groups = fork_groups(cfg, args.project)
+    if args.keep:
+        if not cfg:
+            raise RuntimeError("まだ設定されていません。/session-sync:setup を先に実行してください。")
+        group = find_group(groups, args.session or args.keep)
+        keep = full_id(group, args.keep)
+        with store_lock(wait=50) as got:
+            if not got:
+                raise RuntimeError("ほかの同期が終わらないので、今は実行できませんでした。少し待ってから、もう一度実行してください。")
+            lines = keep_fork(cfg, group, keep, args.force)
+        if args.json:
+            print_json({"ok": True, "lines": lines})
+        else:
+            print("\n".join(lines))
+        return
+    if args.session:
+        groups = [find_group(groups, args.session)]
+    result = [compare_group(cfg, state, g) for g in groups[: args.limit]]
+    if args.json:
+        print_json({"groups": result, "total": len(groups)})
+        return
+    if not result:
+        print("分かれたセッションはありません。")
+        return
+    for c in result:
+        print_compare(c)
+        print()
+    print("残すほうを選ぶ: /session-sync:compare <ID> --keep <残す ID>  (ほかの版は手元のごみ箱に移し、共有先からも外します)")
 
 
 # ---------------------------------------------------------------- 答えるごとに送る (自動同期)
@@ -4755,6 +5401,27 @@ def main():
     a.add_argument("--root", help="--pull で、まだ取り込み先が無いときのフォルダ (既定: 候補のフォルダ)")
     a.add_argument("--timeout", type=int, default=90, help=argparse.SUPPRESS)
     a.set_defaults(fn=cmd_open)
+    a = sp.add_parser("active", help="ほかのデバイスで開いているセッションの一覧")
+    a.add_argument("--json", action="store_true", help="結果を JSON で出す (設定画面用)")
+    a.add_argument("--no-fetch", action="store_true", help="共有先を取ってこない")
+    a.set_defaults(fn=cmd_active)
+    a = sp.add_parser("search", help="セッションの本文を探す (このデバイスと共有先)")
+    a.add_argument("query", nargs="+", help="探す言葉 (空白で区切ると、すべてを含むセッション)")
+    a.add_argument("--project", help="この作業フォルダ (キーかパス) だけを探す")
+    a.add_argument("--limit", type=int, default=20)
+    a.add_argument("--tools", action="store_true", help="ツールの入出力 (コマンドやファイルの中身) も探す")
+    a.add_argument("--local", action="store_true", help="このデバイスのセッションだけを探す")
+    a.add_argument("--no-fetch", action="store_true", help="共有先を取ってこない")
+    a.add_argument("--json", action="store_true", help="結果を JSON で出す (設定画面用)")
+    a.set_defaults(fn=cmd_search)
+    a = sp.add_parser("compare", help="分かれたセッションを比べ、残すほうを選ぶ")
+    a.add_argument("session", nargs="?", help="比べるセッション ID か先頭の数文字 (省略時はすべての分かれたセッション)")
+    a.add_argument("--keep", help="残す版の ID。ほかの版は手元のごみ箱に移し、共有先からも外す")
+    a.add_argument("--force", action="store_true", help="開いたままの印があっても --keep を実行する")
+    a.add_argument("--project", help="この作業フォルダ (キーかパス) だけを見る")
+    a.add_argument("--limit", type=int, default=20)
+    a.add_argument("--json", action="store_true", help="結果を JSON で出す (設定画面用)")
+    a.set_defaults(fn=cmd_compare)
     a = sp.add_parser("update", help="プラグインの新しい版を確かめる / 更新する (claude plugin update)")
     a.add_argument("--check", action="store_true", help="確かめるだけ (12 時間以内に確かめていれば、その結果を使う)")
     a.add_argument("--force", action="store_true", help="前の結果を使わずに確かめ直す")
@@ -4777,7 +5444,7 @@ def main():
     a.add_argument("--turns", choices=["on", "off"], help="Claude が答えるたびにも送るか (既定: on)")
     a.set_defaults(fn=cmd_auto)
     a = sp.add_parser("hook", help=argparse.SUPPRESS)
-    a.add_argument("event", choices=["start", "end", "turn"])
+    a.add_argument("event", choices=["start", "end", "turn", "prompt"])
     a.set_defaults(fn=cmd_hook)
     args = ap.parse_args()
     if args.cmd == "hook":

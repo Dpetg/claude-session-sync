@@ -52,6 +52,9 @@ Project files themselves are expected to be shared with Git. This plugin only sh
 | `/session-sync:push` | Push this device's conversations and settings |
 | `/session-sync:list` | List shared conversations |
 | `/session-sync:open [ID]` | Open a pulled conversation in the Claude desktop app (default: the one last updated in this project) |
+| `/session-sync:search <words>` | Search session text on this device and in the sync store |
+| `/session-sync:compare [ID] [--keep ID]` | Compare split sessions and keep one |
+| `/session-sync:active` | Sessions still open on other devices |
 | `/session-sync:verify` | Check that project files match the device that pushed last |
 | `/session-sync:items [add\|remove] <name>` | Add or remove shared settings items (e.g. `add rules`, `add mcp`, `add file-history`) |
 | `/session-sync:exclude [project\|session] [target]` | Keep a project or conversation out of sync (no argument: list) |
@@ -104,6 +107,29 @@ Since v0.18.0 this plugin is called **session-sync** instead of **session-share*
 - Commands are now `/session-sync:…` and the settings pane is `/session-sync-settings`.
 - The transitional session-share does not auto-sync, so sync never runs twice during the switch. If an old session-share (v0.17.0 or earlier) and session-sync are both installed, the settings pane and startup message say so, and a button removes the old one.
 - This is unrelated to the npm package [session-sync](https://github.com/npow/session-sync) (which moves conversations from Claude Code to Codex and others). Command names and storage differ, so both can be installed.
+
+## Concurrent-use warning, full-text search and split sessions
+
+### Don't continue the same session on two PCs (v0.26.0)
+
+If the same session is continued on two PCs at once, the next sync splits it into two sessions. With auto sync on (`/session-sync:auto on`), each PC writes an "open here" mark for the session to the sync store (`projects/<project>/active/<device>.json`) every time Claude replies, and removes it on exit. Other PCs read it and warn you:
+
+- In the settings pane's pull tab: "<PC> で開いたまま (最後の応答 N 分前)" (still open on <PC>, last reply N minutes ago). "取り込んで開く" and "デスクトップアプリで開く" also show a note afterwards (they still open the session).
+- When you open that session (session start): if it is still open on another PC, or the sync store has a newer continuation that is not pulled yet, both you and Claude are told.
+- When you send a prompt: if the store has not been checked for 2 minutes it is fetched, and if another PC has continued this session you get a warning. Claude tells you before starting work and asks whether to continue here. Each continuation is reported once.
+- `/session-sync:active` lists sessions still open on other PCs; `/session-sync:status` shows them too.
+
+Marks older than 12 hours since the last reply are treated as forgotten (sleep etc.) and ignored. Marks are written only for shared sessions, and not on devices with `--turns off`.
+
+### Search session text
+
+`/session-sync:search <words>` or the settings pane's "検索" (search) tab searches the text of sessions (your prompts and Claude's replies), both on this device and in the sync store (not yet pulled), and shows titles, where they are and a snippet. Words separated by spaces must all appear (case-insensitive). `--tools` also searches tool input and output (commands run, file contents read). Results open with "デスクトップアプリで開く" or "取り込んで開く".
+
+### Compare split sessions and keep one
+
+Sessions split by being continued on two PCs are found by `/session-sync:compare` or the settings pane's "分かれたセッション" (split sessions) tab. Split versions keep the same message IDs up to the split, so splits from earlier versions are found too. It shows how much is shared (the last message before the split) and, for each version, the prompts and last reply written after the split and which PC it came from.
+
+"これを残す" (keep this; `/session-sync:compare <ID> --keep <ID to keep>`) moves the other versions to `~/.ccshare/trash/<time>/` on this device and removes them from the sync store. Copies on other PCs are not deleted, but are not shared again unless continued there (the same mark as prune). Move a file back from the trash to undo. Versions still open on another PC, or possibly open on this device, are refused until closed (`--force` if the mark is stale).
 
 ## Using a cloud drive
 
@@ -242,6 +268,7 @@ bash tests/setup.sh           # setup with no argument (creates the repository w
 bash tests/large.sh           # splitting large conversations, and recovering from a rejected push
 bash tests/linked.sh          # exclusions, and sharing plans, snapshots and MCP settings
 bash tests/choose.sh          # the listing (choices) and apply commands behind the settings pane and /session-sync:choose
+bash tests/concurrent.sh      # concurrent-use warning, full-text search, comparing and tidying split sessions
 bash tests/update.sh          # checking for and installing a new plugin version (claude plugin update)
 bash tests/rename.sh          # switching over from the old name session-share
 bash tests/encrypt.sh          # encryption, key transfer, concurrent pushes, mixing with old versions (needs pip install cryptography)

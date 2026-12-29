@@ -15,6 +15,9 @@ description: Claude Code のセッション履歴と設定を Windows / macOS / 
 | `/session-sync:push` | このデバイスのセッションと設定を送る |
 | `/session-sync:list` | 共有されているセッションの一覧 |
 | `/session-sync:open [ID]` | 取り込んだセッションを Claude デスクトップアプリで開く |
+| `/session-sync:search <言葉>` | セッションの本文 (依頼と答え) を、このデバイスと共有先から探す |
+| `/session-sync:compare [ID] [--keep ID]` | 2 つの PC で続けて分かれたセッションを比べ、残すほうを選ぶ |
+| `/session-sync:active` | ほかのデバイスで開いたままのセッション (両方で続けると分かれる) |
 | `/session-sync:verify` | ファイルが他のデバイスと一致しているか |
 | `/session-sync:items` | 共有する設定項目の追加・削除 (例: `add rules`, `add mcp`, `add file-history`) |
 | `/session-sync:exclude` | 作業フォルダ・セッションを同期から外す (`project` / `session [ID]`) |
@@ -34,7 +37,7 @@ description: Claude Code のセッション履歴と設定を Windows / macOS / 
 
 - セッションの中の絶対パス (作業フォルダの場所、ホーム) を `{{CCSHARE_PROJECT}}` / `{{CCSHARE_HOME}}` に置き換えて保存し、取り込み先のパスに戻す。Claude Code は「作業ディレクトリのパスを変換した名前のフォルダ」からセッションを探すため、取り込み先のパスに合わせたフォルダに置き直す。これで OS やパスが違っても `claude --resume` で再開できる。
 - 作業フォルダは git の `origin` URL で対応付ける。リモートが無ければ `run.sh link --key <共通の名前>` を各デバイスで実行する。
-- 同じセッションを両方のデバイスで進めた場合は、片方を別 ID のセッションとして残す (どちらも消えない)。
+- 同じセッションを両方のデバイスで進めた場合は、片方を別 ID のセッションとして残す (どちらも消えない)。`/session-sync:compare` で比べて残すほうを選べる。自動同期中は、ほかのデバイスで開いたままのセッションを開いたり依頼を送ったりすると知らせるので、そのときは作業を始める前に利用者に伝えて、ここで続けるかを確かめる。
 - OS ごとに変えたい設定は、共有先の `config/settings.windows.json` / `settings.mac.json` / `settings.linux.json` に書くとその OS でだけ上書きされる。
 - Claude Code が作業フォルダごとに書き溜める自動メモリ (`~/.claude/projects/<作業フォルダ>/memory/`) も共有する。両方で書き換わった場合は、相手側の版を `*.from-other-device.md` として隣に置く。
 - 送る前に API キー・トークン・秘密鍵などを検出し、既定では `[REDACTED:種類]` に置き換える (手元は書き換えない)。
