@@ -4669,7 +4669,7 @@ def publish_active(cfg, key, root):
     for sid, v in local_active().items():
         cwd = v.get("cwd")
         if cwd and root and (under(cwd, root) or under(os.path.realpath(cwd), root)) and stored_exists(st / (sid + ".jsonl")):
-            mine[sid] = {"ts": round(v["ts"]),
+            mine[sid] = {"ts": int(v["ts"]),
                          "at": datetime.datetime.fromtimestamp(v["ts"], datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")}
     old = load_json(f, None)
     if mine:

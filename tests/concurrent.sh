@@ -87,7 +87,8 @@ dev B python3 "$S" active | grep -F "開いているセッションはありま�
 # 古い印 (閉じ忘れ) は数えない
 echo '{"cwd":"'"$PA"'","session_id":"'$W'"}' | dev A python3 "$S" hook start >/dev/null
 echo '{"cwd":"'"$PA"'","session_id":"'$W'"}' | dev A python3 "$S" hook turn
-dev B env CCSHARE_ACTIVE_HOURS=0.00001 python3 "$S" active | grep -F "開いているセッションはありません" >/dev/null || fail "古い印を数える"
+sleep 2
+dev B env CCSHARE_ACTIVE_HOURS=0.0003 python3 "$S" active | grep -F "開いているセッションはありません" >/dev/null || fail "古い印を数える"
 echo '{"cwd":"'"$PA"'","session_id":"'$W'"}' | dev A python3 "$S" hook end >/dev/null
 
 # ---- 本文の検索
