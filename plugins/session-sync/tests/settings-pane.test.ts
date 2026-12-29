@@ -838,5 +838,6 @@ test('取り込みの前の設定に、このデバイスだけ、またはほ�
   expect(await ui.find({ key: 'restore-share-mcp-20261227-100000-000000' })).toBeUndefined()
   await ui.press({ key: 'restore-yes-mcp-20261227-100000-000000' })
   await tick()
-  expect(calls.filter((c) => c.argv.includes('restore')).pop()!.argv.slice(-2)).toEqual(['restore', 'mcp-20261227-100000-000000'])
+  // 戻したあとは一覧を読み直すので、戻す操作そのものの呼び出しを探す
+  expect(calls.find((c) => c.argv.includes('mcp-20261227-100000-000000'))!.argv.slice(-2)).toEqual(['restore', 'mcp-20261227-100000-000000'])
 })
