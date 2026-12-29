@@ -16,7 +16,8 @@ description: Claude Code のセッション履歴と設定を Windows / macOS / 
 | `/session-sync:list` | 共有されているセッションの一覧 |
 | `/session-sync:open [ID]` | 取り込んだセッションを Claude デスクトップアプリで開く |
 | `/session-sync:verify` | ファイルが他のデバイスと一致しているか |
-| `/session-sync:items` | 共有する設定項目の追加・削除 (例: `add rules`, `add mcp`, `add file-history`) |
+| `/session-sync:items` | 共有する設定項目の追加・削除 (例: `add rules`, `add mcp`, `add file-history`, `add plugins`) |
+| `/session-sync:plugins` | 共有しているプラグインの一覧 / `push` で今すぐ送る / `pull` で今すぐ入れる |
 | `/session-sync:exclude` | 作業フォルダ・セッションを同期から外す (`project` / `session [ID]`) |
 | `/session-sync:include` | 除外を取り消す |
 | `/session-sync-settings` | 設定画面 (共有する項目・作業フォルダ・セッションを一覧でオン・オフして保存。このデバイスのまだ共有していない作業フォルダ・セッションも選んで共有できる。デスクトップアプリの左の一覧のセクションごとにも並べられる (読むだけ)。「取り込み」タブで、共有先のセッションを取り込み先のフォルダを決めて選んで取り込める) |
@@ -39,6 +40,7 @@ description: Claude Code のセッション履歴と設定を Windows / macOS / 
 - Claude Code が作業フォルダごとに書き溜める自動メモリ (`~/.claude/projects/<作業フォルダ>/memory/`) も共有する。両方で書き換わった場合は、相手側の版を `*.from-other-device.md` として隣に置く。
 - 送る前に API キー・トークン・秘密鍵などを検出し、既定では `[REDACTED:種類]` に置き換える (手元は書き換えない)。
 - プランモードのプランはセッションと一緒に共有する (既定オン)。`items add file-history` で編集前のスナップショット (別デバイスでもチェックポイントを戻せる)、`items add mcp` で `~/.claude.json` の MCP サーバ (user / local スコープ) も共有する。MCP の env・headers の値など秘密は送らず、取り込み先の手元の値を使う。手元に無ければそのサーバは追加せず、要る値を知らせる。
+- `items add plugins` で、入れているプラグイン (user スコープ) とマーケットプレイスを共有し、ほかのデバイスでは公式の `claude plugin marketplace add` / `claude plugin install` で同じものを入れる (起動時はバックグラウンド)。片方で外したものは外す。settings.json が呼んでいる `~/.claude` の中のファイル (ステータスラインのスクリプトなど) は自動で設定と一緒に共有する。
 - `exclude project` / `exclude session [ID]` で同期から外す。全デバイスに効き、共有先からは消すが手元は消さない。
 - 認証情報 (`.credentials.json`)、`~/.claude.json` のアカウント情報、`settings.local.json` は共有しない。
 - ファイル確認では `.gitignore` 対象、`.env*`, `*.local.*`, `.venv/`, `node_modules/` などの環境固有ファイルを除外し、改行コードの差は無視する。作業フォルダ直下の `.ccshareignore` で除外を追加できる。

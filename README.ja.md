@@ -17,6 +17,7 @@ Windows / macOS / Linux、デュアルブートや複数の PC の間で、Claud
 - `/session-sync:prune` で共有先から古いセッションを外し、git の履歴を作り直して容量を減らせる
 - `/session-sync:exclude` で作業フォルダ単位・セッション単位で同期から外せる。`/session-sync-settings` の設定画面で、一覧からチェックを付け外しして切り替えられる
 - プランモードのプランもセッションと一緒に共有。編集前のスナップショット (file-history) と MCP サーバの設定 (秘密の値は除く) も選んで共有できる
+- 入れているプラグインとマーケットプレイスも選んで共有でき、ほかの PC にも同じプラグインを自動で入れる ([プラグイン](#プラグイン))
 - 新しい版が出たら設定画面と入力欄の上の帯で知らせ、設定画面の「更新する」ボタンで更新できる ([プラグインを更新する](#プラグインを更新する))
 
 作業フォルダのファイル自体は Git で共有する前提です。このプラグインが共有するのは Claude Code 側のデータだけです。
@@ -53,7 +54,8 @@ Windows / macOS / Linux、デュアルブートや複数の PC の間で、Claud
 | `/session-sync:list` | 共有されているセッションの一覧 |
 | `/session-sync:open [ID]` | 取り込んだセッションを Claude デスクトップアプリで開く (省略時はこの作業フォルダで最後に更新したセッション) |
 | `/session-sync:verify` | ファイルが最後に push したデバイスと一致しているか |
-| `/session-sync:items [add\|remove] <名前>` | 共有する設定項目の追加・削除 (例: `add rules`, `add mcp`, `add file-history`) |
+| `/session-sync:items [add\|remove] <名前>` | 共有する設定項目の追加・削除 (例: `add rules`, `add mcp`, `add file-history`, `add plugins`) |
+| `/session-sync:plugins [push\|pull]` | 共有しているプラグインの一覧 / 今すぐ送る・入れる |
 | `/session-sync:exclude [project\|session] [対象]` | 作業フォルダ・セッションを同期から外す (引数なしで一覧) |
 | `/session-sync:include project\|session [対象]` | 除外を取り消す |
 | `/session-sync-settings` | 設定画面を開く (共有する項目・作業フォルダ・セッションを一覧でオン・オフして保存) |
@@ -145,6 +147,10 @@ git init --bare /srv/git/claude-sessions.git
 | プランモードのプラン (`~/.claude/plans/`。共有しているセッションのものだけ) | `exclude` で除外した作業フォルダ・セッション |
 | 編集前のスナップショット (`~/.claude/file-history/`。`items add file-history` で有効) | 秘密情報を含むスナップショット |
 | MCP サーバの設定 (`~/.claude.json`。`items add mcp` で有効、秘密の値は除く) | MCP の環境変数・ヘッダの値 |
+| settings.json から使っている `~/.claude` のファイル (ステータスラインのスクリプトなど) | プラグインの中身 (各 PC で公式の `claude plugin install` で入れ直す) |
+| 入れているプラグインとマーケットプレイス (`items add plugins` で有効) | project / local スコープのプラグイン |
+
+settings.json が `~/.claude` の中のファイルを呼んでいるとき (`/statusline` で作った `~/.claude/statusline-command.sh` など) は、そのファイルも設定と一緒に共有します (実行権限ごと)。
 
 OS ごとに変えたい設定 (statusLine のコマンドなど) は、共有先リポジトリの `config/settings.windows.json` / `settings.mac.json` / `settings.linux.json` に書くと、その OS でだけ上書きされます。
 
@@ -169,6 +175,18 @@ OS ごとに変えたい設定 (statusLine のコマンドなど) は、共有�
   - `env` と `headers` の値、名前が秘密らしい項目 (token, secret, password, api_key など) は `[REDACTED:名前]` にして送ります。`${API_KEY}` のような環境変数の参照はそのまま送ります。
   - 取り込むとき、伏せた値は手元の同じサーバの値を使います。手元に無ければそのサーバは追加せず、どの値が要るかを表示します。`claude mcp add` で値を入れて追加すれば、以後はそのまま同期されます。各デバイスで環境変数に入れて `${VAR}` で参照するのがおすすめです。
   - サーバごとに同期します。片方で削除したサーバはもう片方からも消え、両方で変えたサーバは手元を残します。`~/.claude.json` を書き換える前に `~/.ccshare/backup-claude-json/` に控えを取ります。反映は Claude Code の次回起動からです。
+
+## プラグイン
+
+`/session-sync:items add plugins` (または設定画面の「共有する項目」の plugins) でオンにすると、入れているプラグインを PC 間でそろえます (既定はオフ。ほかの PC にプログラムを入れることになるので、選んだときだけ動きます)。
+
+- 送るのは、全作業フォルダ共通 (user スコープ) で入れたプラグインの名前と、その入手元のマーケットプレイス (GitHub・git の URL・フォルダ) です。プラグインの中身は送らず、取り込む PC で公式の `claude plugin marketplace add` と `claude plugin install` を実行して入れます。有効・無効は、これまでどおり `settings.json` の `enabledPlugins` として共有されます。
+- 同じ入手元のマーケットプレイスが、PC によって別の名前で登録されていても同じものとして扱います。フォルダのマーケットプレイスは、ホームからの位置が同じフォルダを使います (無ければ入れずに知らせます)。
+- 片方の PC で外したプラグインは、もう片方でも外します。
+- 起動時の自動同期では、時間がかかるのでバックグラウンドで入れ、結果は次に起動したときに知らせます。入れたプラグインは `/reload-plugins` と打つか、開き直すと使えます。
+- `claude` コマンドが見つからない PC では入れずに、打つコマンドを表示します。
+- session-sync 自身と、作業フォルダの `.claude/settings.json` に書かれる project スコープ (git で共有されます)、その PC だけの local スコープのプラグインは対象外です。
+- `/session-sync:plugins` で、共有しているプラグインと、次の取り込みで入れる・外すものを確かめられます。
 
 ## 秘密情報
 
@@ -241,6 +259,7 @@ bash tests/folder.sh          # クラウドドライブ (同期フォルダ) �
 bash tests/setup.sh           # 引数なしの setup (gh でリポジトリを用意)
 bash tests/large.sh           # 大きなセッションの分割と、push を拒否されたときの立ち直り
 bash tests/linked.sh          # 同期の除外、プラン・スナップショット・MCP 設定の共有
+bash tests/plugins.sh         # プラグインの共有と、settings.json から使っているファイルの共有
 bash tests/choose.sh          # 設定画面と選択式の切り替えが使う一覧 (choices) と反映 (apply)
 bash tests/update.sh          # プラグインの新しい版の確認と更新 (claude plugin update)
 bash tests/rename.sh          # 旧名 session-share からの切り替え
