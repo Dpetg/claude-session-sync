@@ -8,7 +8,7 @@ const LEGACY_PANE = 'session-share-settings'
 const PAGE = 15
 
 // 画面の状態
-let tab = 'items' // items | share | pull | encrypt
+let tab = 'items' // items | share | pull | encrypt | devices
 let data = null // choices の結果
 let loading = false
 let busy = false
@@ -47,6 +47,12 @@ let updated = null // { old, new, message } / { error: [...] }
 let myVersion = null // このプラグインの版 (plugin.json)
 // 旧名 (session-share) の古い版が残っているとき、それを外す操作: null / 'busy' / { ok, lines }
 let legacy = null
+// デバイスと設定の復元のタブ: ccshare devices --json / restore list --json の結果 / 'loading' / { error }
+let devs = null
+let backups = null
+let devBusy = null // 実行中の操作の説明
+let devMsg = null // { kind, lines }
+let devConfirm = null // 確認待ち: { kind: 'remove', name } | { kind: 'restore', id, share }
 
 // ---------------------------------------------------------------- ccshare.py の呼び出し
 
@@ -150,6 +156,53 @@ async function encAction($, label, args, stdin) {
   await loadEnc($)
   status = null
   void load($)
+}
+
+// ---------------------------------------------------------------- デバイスと設定の復元
+
+async function loadDevices($) {
+  devs = 'loading'
+  backups = 'loading'
+  $.ui.invalidate('ui.render')
+  const get = async (args) => {
+    try {
+      const r = await ccshare($, args, undefined, 120000)
+      if (r.exitCode !== 0) throw new Error(errorText(r))
+      return JSON.parse(r.stdout)
+    } catch (err) {
+      return { error: String(err.message || err) }
+    }
+  }
+  const [d, b] = await Promise.all([get(['devices', '--json']), get(['restore', 'list', '--json'])])
+  devs = d
+  backups = b
+  $.ui.invalidate('ui.render')
+}
+
+async function devAction($, label, args) {
+  if (devBusy) return
+  devBusy = label
+  devMsg = null
+  devConfirm = null
+  $.ui.invalidate('ui.render')
+  try {
+    const r = await ccshare($, args, undefined, 600000)
+    const lines = (clean(r.stdout) + (r.exitCode !== 0 ? '\n' + errorText(r) : '')).split('\n').map((l) => l.replace(/^ccshare: /, '')).filter((l) => l.trim())
+    devMsg = { kind: r.exitCode === 0 ? 'ok' : 'error', lines: lines.length ? lines : ['終了コード ' + r.exitCode] }
+  } catch (err) {
+    devMsg = { kind: 'error', lines: [String(err.message || err)] }
+  }
+  devBusy = null
+  await loadDevices($)
+}
+
+// 共有先の時刻 (UTC, 2026-12-29T09:41:00Z) を、この PC の時刻で出す
+function localTime(t) {
+  if (!t) return ''
+  const d = new Date(String(t).replace(' ', 'T') + (/Z$|[+-]\d\d:?\d\d$/.test(t) ? '' : 'Z'))
+  if (isNaN(d.getTime())) return String(t)
+  const p = (n) => String(n).padStart(2, '0')
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes())
 }
 
 async function showKey($) {
@@ -818,6 +871,69 @@ export function register(on) {
       ]
     }
 
+    // デバイスと設定の復元のタブ
+    const devRows = () => {
+      const out = []
+      const dim = (t) => Text({ dimColor: true, children: [t] })
+      const row = (children) => Box({ flexDirection: 'row', columnGap: 2, children })
+      if (devs === null) void loadDevices($)
+      out.push(Text({ bold: true, children: ['この共有先を使っているデバイス'] }))
+      if (devs === null || devs === 'loading') out.push(Progress({ label: 'デバイスの一覧を読み込んでいます…' }))
+      else if (devs.error) out.push(Text({ color: 'error', children: ['読み込めませんでした: ' + devs.error] }))
+      else if (!devs.devices.length) out.push(dim('まだ記録がありません。'))
+      else {
+        out.push(dim('最後に送った時刻は、そのデバイスが最後に共有先へ送ったときです (この PC の時刻)。登録解除しても、共有したセッションは消えません。'))
+        for (const d of devs.devices) {
+          const info = [d.os || 'OS 不明', d.version ? 'v' + d.version : '', d.projects ? '作業フォルダ ' + d.projects : '', d.sessions ? '送ったセッション ' + d.sessions : ''].filter(Boolean).join(' · ')
+          const confirming = devConfirm && devConfirm.kind === 'remove' && devConfirm.name === d.device
+          out.push(row([
+            Text({ bold: d.me, children: [(d.me ? '● ' : '　 ') + d.device + (d.me ? ' (このデバイス)' : '')] }),
+            Text({ dimColor: !d.idle, color: d.idle ? 'warning' : undefined, children: ['最後に送った時刻 ' + (localTime(d.last) || '不明') + (d.idle ? ' (' + devs.idle_days + ' 日以上使っていません)' : '')] }),
+            dim(info),
+            ...(d.me || devBusy ? [] : confirming
+              ? [Button({ key: 'dev-rm-yes-' + d.id, label: '登録解除する', variant: 'primary', onPress: () => { void devAction($, d.device + ' を登録解除しています…', ['devices', 'remove', d.device]) } }),
+                 Button({ key: 'dev-rm-no-' + d.id, label: 'やめる', onPress: () => { devConfirm = null; redraw() } })]
+              : [Button({ key: 'dev-rm-' + d.id, plain: true, label: '登録解除…', onPress: () => { devConfirm = { kind: 'remove', name: d.device }; redraw() } })]),
+          ]))
+          if (confirming) out.push(Text({ color: 'warning', children: ['　 ' + d.device + ' の記録 (アプリの一覧・作業フォルダの場所など) を共有先から消します。そのデバイスでまた同期すると、自動でまた登録されます。'] }))
+        }
+      }
+      out.push(Text({ bold: true, children: ['設定を元に戻す'] }))
+      if (backups === null || backups === 'loading') out.push(Progress({ label: '控えを読み込んでいます…' }))
+      else if (backups.error) out.push(Text({ color: 'error', children: ['読み込めませんでした: ' + backups.error] }))
+      else if (!backups.backups.length) out.push(dim('元に戻せる控えはまだありません。ほかのデバイスの設定を取り込んで書き換えるときに、前の状態を控えます。'))
+      else {
+        out.push(dim('取り込みで書き換える前の設定に戻します。戻す前の状態も控えるので、戻したこともまた戻せます。'))
+        if (backups.held) out.push(Text({ color: 'warning', children: ['今は ' + localTime(backups.held.at) + ' に戻した設定のままにしています。ほかのデバイスで設定が変わると、また取り込みます。'] }))
+        for (const b of backups.backups.slice(0, 10)) {
+          const what = [...b.items, ...b.created.map((c) => c + ' (取り込みで追加されたものを消す)')].join(', ')
+          const confirming = devConfirm && devConfirm.kind === 'restore' && devConfirm.id === b.id
+          out.push(row([
+            Text({ children: [localTime(b.at) + '  ' + (b.reason === 'restore' ? '戻す前の状態' : '取り込みの前')] }),
+            dim(what),
+            ...(devBusy ? [] : confirming ? [] : [Button({ key: 'restore-' + b.id, plain: true, label: 'この状態に戻す…', onPress: () => { devConfirm = { kind: 'restore', id: b.id }; redraw() } })]),
+          ]))
+          if (confirming) {
+            if (b.kind === 'mcp') out.push(Text({ color: 'warning', children: ['　 MCP の設定をこの状態に戻します。次に送るとき、ほかのデバイスにも送られます。'] }))
+            else out.push(Text({ color: 'warning', children: ['　 このデバイスだけ戻すと、ほかのデバイスで設定が変わるまでは、取り込みで上書きしません。'] }))
+            out.push(row([
+              Button({ key: 'restore-yes-' + b.id, label: b.kind === 'mcp' ? '戻す' : 'このデバイスだけ戻す', variant: 'primary', onPress: () => { void devAction($, '設定を戻しています…', ['restore', b.id]) } }),
+              ...(b.kind === 'mcp' ? [] : [Button({ key: 'restore-share-' + b.id, label: '戻して、ほかのデバイスにも送る', onPress: () => { void devAction($, '設定を戻して送っています…', ['restore', b.id, '--share']) } })]),
+              Button({ key: 'restore-no-' + b.id, label: 'やめる', onPress: () => { devConfirm = null; redraw() } }),
+            ]))
+          }
+        }
+      }
+      if (devBusy) out.push(Progress({ label: devBusy }))
+      if (devMsg) {
+        out.push(Box({
+          flexDirection: 'column',
+          children: devMsg.lines.map((l, i) => (devMsg.kind === 'error' ? Text({ color: 'error', children: [l] }) : Text({ color: i === 0 ? 'success' : undefined, dimColor: i > 0, children: [l] }))),
+        }))
+      }
+      return out
+    }
+
     // 暗号化のタブ
     const encRows = () => {
       const out = []
@@ -900,6 +1016,8 @@ export function register(on) {
     if (data && loading && !busy) rows.push(Progress({ label: '読み込み直しています…' }))
     if (tab === 'encrypt') {
       rows.push(...encRows())
+    } else if (tab === 'devices') {
+      rows.push(...devRows())
     } else if (!data) {
       rows.push(loading ? Progress({ label: '共有の状態を読み込んでいます…' }) : Text({ dimColor: true, children: ['共有の状態を読み込めませんでした。'] }))
     } else if (tab === 'items') {
@@ -1151,7 +1269,7 @@ export function register(on) {
         Box({
           flexDirection: 'row',
           columnGap: 3,
-          children: [tabButton('items', '共有する項目', '1'), tabButton('share', '共有する作業フォルダ・セッション', '2'), tabButton('pull', '取り込み', '3'), tabButton('encrypt', '暗号化', '4')],
+          children: [tabButton('items', '共有する項目', '1'), tabButton('share', '共有する作業フォルダ・セッション', '2'), tabButton('pull', '取り込み', '3'), tabButton('encrypt', '暗号化', '4'), tabButton('devices', 'デバイス・設定の復元', '5')],
         }),
         Box({ flexDirection: 'column', children: rows }),
         ...(busy
@@ -1181,7 +1299,7 @@ export function register(on) {
                 redraw()
               },
             }),
-            Button({ key: 'reload', label: '再読み込み', hotkey: 'r', onPress: () => { status = null; void load($) } }),
+            Button({ key: 'reload', label: '再読み込み', hotkey: 'r', onPress: () => { status = null; if (tab === 'devices') devs = null; void load($) } }),
             n ? Text({ color: 'warning', children: [footer] }) : Text({ dimColor: true, children: [footer] }),
           ],
         }),

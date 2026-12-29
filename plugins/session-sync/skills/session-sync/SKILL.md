@@ -26,6 +26,8 @@ description: Claude Code のセッション履歴と設定を Windows / macOS / 
 | `/session-sync:slim` | 共有先のコピーからフックの出力・画像を削る設定 |
 | `/session-sync:prune` | 共有先から古いセッションを外して容量を減らす |
 | `/session-sync:encrypt` | 共有先のデータの暗号化 (`on` / `off` / 鍵の確認・取り込み)。鍵の文字列はチャットに出さず、設定画面の「暗号化」タブかユーザー自身のターミナルで扱う |
+| `/session-sync:restore` | 取り込みで書き換えた設定・MCP の設定を、取り込む前の状態に戻す (`list` / `latest` / `<ID>`、`--share` でほかのデバイスにも送る) |
+| `/session-sync:devices` | 共有先を使っているデバイスと最後に送った時刻。`remove <名前>` で使わなくなったデバイスを登録解除 (共有したセッションは残る)、`rename <名前>` でこのデバイスの名前を変える |
 | `/session-sync:status` | 状態の確認 |
 
 スクリプトを直接実行する場合は `bash "${CLAUDE_PLUGIN_ROOT}/scripts/run.sh" <サブコマンド>`。
