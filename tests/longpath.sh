@@ -16,7 +16,12 @@ conv() { # デバイス フォルダ名 cwd 会話ID 内容
   echo '{"type":"user","cwd":"'"$3"'","sessionId":"'$4'","message":{"role":"user","content":"'"$5"'"},"timestamp":"2026-12-01T10:00:00Z"}' >> "$d/$4.jsonl"
 }
 export CCSHARE_DESKTOP_DIR="$T/no-desktop"
-DEEP="clients/2026/yamamura-office/projects/website-renewal-with-a-long-name/apps/customer-portal-frontend/packages/shared-components-library/src/components/forms/date-and-time-pickers"
+# 200 文字を少し超える深さにする (以前の版の切り詰めない名前も、macOS のファイル名の上限 255 に収まるように)
+DEEP="clients"
+for seg in 2026 yamamura-office projects website-renewal apps customer-portal packages shared-components src components forms pickers date-and-time inputs a b c d e f g h i j k l m n o p q r s t u v w x y z; do
+  n=$(old_enc "$T/B/home/Git/$DEEP"); [ ${#n} -gt 200 ] && break
+  DEEP="$DEEP/$seg"
+done
 git init -q --bare "$T/remote.git"
 git init -q "$T/origin" && (cd "$T/origin" && echo hi > a.txt && git add a.txt && git -c user.name=t -c user.email=t@t commit -qm i)
 PA="$T/A/home/Git/$DEEP"; mkdir -p "$(dirname "$PA")"; git clone -q "$T/origin" "$PA"
