@@ -828,7 +828,7 @@ test('本文を検索して、このデバイスのものは開き、共有先�
   await tick()
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'tab-search' })
-  await ui.type({ key: 'search' }, '締め日')
+  await ui.input({ key: 'search', text: '締め日', kind: 'change' })
   await ui.press({ key: 'search-tools' })
   await ui.press({ key: 'search-run' })
   await tick()
