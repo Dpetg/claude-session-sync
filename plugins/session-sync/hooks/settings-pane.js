@@ -31,6 +31,7 @@ let bandConfirm = false // 共有先から消す前の確認を出している�
 let bandMsg = null // 帯に出す結果 { kind: 'ok' | 'error', text }
 let opening = null // デスクトップアプリで開いているセッションの ID
 let recent // ほかの PC で最近使ったセッション (ccshare recent の結果) / 'loading' / { error }
+let wtForce = null // 引き継ぎで「手元の変更を退避して引き継ぐ」を出している行 (作業フォルダのキー + デバイス)
 const appsMore = new Set() // ほかの PC のアプリの一覧で「もっと見る」を押したデバイス
 const APPS_SHOW = 12
 // 暗号化: ccshare encrypt status --json の結果 / 'loading' / { error }
@@ -387,7 +388,7 @@ async function pullAndOpen($, x) {
   status = null
   $.ui.invalidate('ui.render')
   try {
-    const args = ['open', x.id, '--pull', '--project', x.key]
+    const args = ['open', x.id, '--pull', '--project', x.key, '--take-files']
     if (!x.root && x.suggest) args.push('--root', x.suggest)
     const r = await ccshare($, args, undefined, 600000)
     if (r.exitCode !== 0) throw new Error(errorText(r))
@@ -400,6 +401,49 @@ async function pullAndOpen($, x) {
   }
   opening = null
   $.ui.invalidate('ui.render')
+}
+
+// 作業中のファイルを引き継ぐ: ほかの PC のコミット前の変更 (git の無いフォルダはファイル) を、このデバイスの作業フォルダに重ねる
+async function takeWorktree($, w, force) {
+  if (opening) return
+  const id = w.key + '|' + w.device
+  opening = id
+  status = null
+  $.ui.invalidate('ui.render')
+  try {
+    const r = await ccshare($, ['worktree', 'take', '--project', w.key, '--from', w.device, '--json', ...(force ? ['--force'] : [])], undefined, 600000)
+    if (r.exitCode !== 0) {
+      const text = errorText(r)
+      if (text.includes('--force')) wtForce = id
+      throw new Error(text)
+    }
+    const out = JSON.parse(r.stdout)
+    status = { kind: 'ok', lines: out.lines || ['引き継ぎました。'] }
+    wtForce = null
+    recent = undefined
+  } catch (err) {
+    status = { kind: 'error', lines: String(err.message || err).replace(/^ccshare: /, '').split('\n') }
+  }
+  opening = null
+  $.ui.invalidate('ui.render')
+}
+
+function worktreeRow($, { Box, Text, Button }, w) {
+  const id = w.key + '|' + w.device
+  const busyNow = opening === id
+  const buttons = [Button({ key: 'wt-' + id, plain: true, label: busyNow ? '引き継いでいます…' : '引き継ぐ', onPress: () => { void takeWorktree($, w, false) } })]
+  if (wtForce === id && !busyNow) {
+    buttons.push(Button({ key: 'wtf-' + id, plain: true, label: '手元の変更を退避して引き継ぐ', onPress: () => { void takeWorktree($, w, true) } }))
+  }
+  const meta = [w.time || '', w.device, w.branch && w.branch !== 'HEAD' ? 'ブランチ ' + w.branch : '', shortKey(w.key)]
+  return Box({
+    flexDirection: 'row',
+    columnGap: 2,
+    children: [
+      Text({ children: [w.summary, Text({ dimColor: true, children: ['  ' + meta.filter(Boolean).join(' · ')] })] }),
+      ...buttons,
+    ],
+  })
 }
 
 // ---------------------------------------------------------------- プラグインの更新
@@ -1036,6 +1080,12 @@ export function register(on) {
           rows.push(Text({ color: 'error', children: ['読み込めませんでした: ' + recent.error] }))
         } else {
           const apps = recent.apps || []
+          const wt = recent.worktree || []
+          if (wt.length) {
+            rows.push(Text({ bold: true, children: ['ほかの PC の作業中のファイル'] }))
+            rows.push(Text({ dimColor: true, children: ['ほかの PC でコミットする前の変更 (git の無いフォルダはファイル) です。「引き継ぐ」で、このデバイスの作業フォルダに同じ変更を重ね、続きから作業できます。このデバイスにもコミット前の変更があるときは引き継がずに知らせます。上書きする手元のファイルは控えてから置きます。'] }))
+            for (const w of wt) rows.push(worktreeRow($, { Box, Text, Button }, w))
+          }
           for (const a of apps) {
             rows.push(Text({ bold: true, children: [a.device + ' のアプリの一覧'] }))
             rows.push(Text({ dimColor: true, children: ['アプリ左の一覧に出ている ' + a.device + ' のセッションと同じ題名・同じ並びです。「取り込んで開く」で、このデバイスのセッションとして続きから開きます (' + a.device + ' が起きていなくても、最後に送られたところまで続けられます)。'] }))
