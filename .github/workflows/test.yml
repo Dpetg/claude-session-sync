@@ -32,6 +32,7 @@ jobs:
       - run: bash tests/setup.sh
       - run: bash tests/folder.sh
       - run: bash tests/linked.sh
+      - run: bash tests/plugins.sh
       - run: bash tests/choose.sh
       - run: bash tests/local.sh
       - run: bash tests/pull.sh
@@ -40,6 +41,7 @@ jobs:
       - run: bash tests/turn.sh
       - run: bash tests/apps.sh
       - run: bash tests/devices.sh
+      - run: bash tests/worktree.sh
       - run: python -m pip install cryptography
       - run: bash tests/encrypt.sh
       - run: bash tests/update.sh

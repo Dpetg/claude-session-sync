@@ -25,7 +25,7 @@ export CCSHARE_DESKTOP_DIR="$T/no-desktop"
 DA="$T/A/desktop"; mkdir -p "$DA/claude-code-sessions/acc/org"
 echo '{"preferences": {"dframe-group-scopes": {"acc/org": {"groups": [{"id": "g1", "name": "事務所", "mode": "code"}, {"id": "g2", "name": "勉強", "mode": "code"}], "assignments": {"code:local_u1": "g1", "code:local_u2": "g2", "code:local_u3": "g1"}}}}}' > "$DA/claude_desktop_config.json"
 for x in "u1 a1" "u2 a2" "u3 n1"; do set -- $x; echo '{"sessionId": "local_'$1'", "cliSessionId": "'$2'"}' > "$DA/claude-code-sessions/acc/org/local_$1.json"; done
-CCSHARE_DESKTOP_DIR="$DA" dev A python3 "$S" apply '{"projects": {"example.com/me/app": "all", "notes": "all"}}' >/dev/null
+CCSHARE_DESKTOP_DIR="$DA" dev A python3 "$S" apply '{"projects": {"example.com/me/app": "all", "folder/docs/notes": "all"}}' >/dev/null
 dev B python3 "$S" init --remote "$T/remote.git" --device devB >/dev/null
 
 # B: 共有先のプロジェクトと、各デバイスのフォルダ・取り込み先の候補が並ぶ
@@ -34,8 +34,8 @@ p = {x["key"]: x for x in s["projects"]}
 a = p["example.com/me/app"]
 assert a["devices"] == {"devA": "'"$PA"'"} and a["root"] is None and a["pull"] is None, a
 assert a["suggest"] == "'"$T/B/home/Git/app"'", a["suggest"]
-assert a["sections"] == ["事務所", "勉強"] and p["notes"]["sections"] == ["事務所"], (a, p["notes"])
-assert p["notes"]["suggest"] == "'"$T/B/home/docs/notes"'", p["notes"]' "共有先の一覧"
+assert a["sections"] == ["事務所", "勉強"] and p["folder/docs/notes"]["sections"] == ["事務所"], (a, p["folder/docs/notes"])
+assert p["folder/docs/notes"]["suggest"] == "'"$T/B/home/docs/notes"'", p["folder/docs/notes"]' "共有先の一覧"
 dev B python3 "$S" choices --project example.com/me/app | json '
 assert [r["id"] for r in s["sessions"]] and not any(r["pick"] or r["local"] for r in s["sessions"]), s
 assert {r["id"]: r["section"] for r in s["sessions"]} == {"a1": "事務所", "a2": "勉強", "a3": None}, s["sessions"]
@@ -70,10 +70,10 @@ test -f "$DB/a1.jsonl" && test -f "$DB/a3.jsonl" || fail "すべて取り込む�
 
 # 取り込み先を自分で決める (git ではないフォルダ)
 MB="$T/B/home/Documents/my-notes"
-dev B python3 "$S" apply '{"pull": [{"key": "notes", "root": "'"$MB"'", "all": true}]}' >/dev/null
+dev B python3 "$S" apply '{"pull": [{"key": "folder/docs/notes", "root": "'"$MB"'", "all": true}]}' >/dev/null
 test -f "$T/B/home/.claude/projects/$(enc "$MB")/n1.jsonl" || fail "選んだフォルダに取り込まれない"
 OUT=$(dev B python3 "$S" apply '{"pull": [{"key": "example.com/me/other", "root": "'"$MB"'"}]}' 2>&1) && fail "別のプロジェクトのフォルダに取り込めてしまう"
-echo "$OUT" | grep -F "すでに notes のフォルダ" >/dev/null || fail "フォルダの重複のエラー: $OUT"
+echo "$OUT" | grep -F "すでに folder/docs/notes のフォルダ" >/dev/null || fail "フォルダの重複のエラー: $OUT"
 
 # 従来どおりにリンクしたプロジェクト (選んでいない) は、すべて取り込む
 dev A python3 "$S" choices | json '
