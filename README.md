@@ -52,7 +52,7 @@ Project files themselves are expected to be shared with Git. This plugin only sh
 
 | Command | What it does |
 |---|---|
-| `/session-sync:setup [onedrive\|dropbox\|gdrive\|icloud\|box\|URL\|owner/repo\|folder]` | Initial setup (with no argument, creates a private repository with gh) |
+| `/session-sync:setup [onedrive\|dropbox\|gdrive\|icloud\|box\|URL\|owner/repo\|folder] [--join]` | Initial setup (with no argument, creates a private repository with gh; `--join` joins a store another PC already uses) |
 | `/session-sync:pull` | Pull conversations and settings from other devices |
 | `/session-sync:push` | Push this device's conversations and settings |
 | `/session-sync:list` | List shared conversations |
@@ -166,7 +166,12 @@ git init --bare /srv/git/claude-sessions.git
 - Setup checks the connection first and stops with the reason and what to check if it fails.
 - To use a dedicated SSH key, or a CA certificate for a self-signed HTTPS server, run the script's `init` with `--ssh-key <private key>` or `--ca-cert <CA cert>`. These are stored only on that device. (`/session-sync:setup` passes them for you if you mention them.)
 - To move to another server, run setup again with the new URL. If the new repository is empty, everything is copied there; other devices then switch with the same command and continue from it.
+- If two PCs ended up on different stores (for example one on a self-hosted server and one on GitHub), the other PC's sessions never show up. The Pull tab warns when the store holds no record of any other PC, and `/session-sync:status` shows the store on its `共有先:` (store) line. Run `/session-sync:setup <URL of the store to keep> --join` on the PC that should move (v0.28.0): its old local copy is kept in `~/.ccshare/store-before-join-<time>/`, it takes in the other PC's sessions, and it sends its own sessions again. The old store itself is not touched.
 - Projects are matched across devices by their git `origin` URL, ignoring the SSH/HTTPS difference and port numbers, so `git@host:me/app.git` and `https://host/me/app` count as the same project.
+
+## Sessions made by programs are hidden (v0.28.0)
+
+Some plugins start Claude in the background, for example to write a summary of a session. Those runs are saved as sessions too, and their title is the start of the request, such as "Below is a conversation log from a Claude Code coding session". session-sync treats a session as made by a program when its first request starts that way, or when it records that another session started it as a subprocess. Such sessions are not sent to the store unless you picked them one by one, and the settings pane hides them behind a "show" button. Nothing is deleted on the device.
 
 ## What is shared
 

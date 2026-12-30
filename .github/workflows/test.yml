@@ -39,6 +39,7 @@ jobs:
       - run: bash tests/pull.sh
       - run: bash tests/open.sh
       - run: bash tests/bridge.sh
+      - run: bash tests/join.sh
       - run: bash tests/turn.sh
       - run: bash tests/apps.sh
       - run: bash tests/devices.sh

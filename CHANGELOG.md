@@ -3,6 +3,15 @@
 All notable changes to session-sync (formerly session-share), newest first. Japanese: [CHANGELOG.ja.md](CHANGELOG.ja.md).
 When you bump the version in `plugins/session-sync/.claude-plugin/plugin.json`, add a heading for it to both this file and CHANGELOG.ja.md (a test checks this). Once it reaches main, a tag and a GitHub release for that version are created automatically.
 
+## [0.28.0] - 2026-12-30
+
+### Fixed
+- When two PCs used different stores (say one on a self-hosted server and one on GitHub), the other PC's sessions never appeared in the Pull tab, and moving to the other store stopped with "the new store holds different content". `/session-sync:setup <URL> --join` now joins the store another PC already uses. The old local copy is kept in `~/.ccshare/store-before-join-<time>/`, the other PC's sessions are pulled, and this device's sessions are sent again. The old store itself is not changed.
+- Background Claude runs that other plugins start to write session summaries (titled "Below is a conversation log from a Claude Code coding session…") filled the session lists. A session whose first request starts that way, or that records being started by another session as a subprocess, now counts as made by a program: it is not sent unless picked one by one, and the settings pane hides it behind a "show" button. Nothing is deleted on the device.
+
+### Added
+- The Pull tab warns, with the store URL, when the store holds no record of any other PC. `/session-sync:status` has a new `共有先:` (store) line with the git URL or folder.
+
 ## [0.27.0] - 2026-12-30
 
 ### Fixed

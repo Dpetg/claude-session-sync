@@ -52,7 +52,7 @@ Windows / macOS / Linux、デュアルブートや複数の PC の間で、Claud
 
 | コマンド | 内容 |
 |---|---|
-| `/session-sync:setup [onedrive\|dropbox\|gdrive\|icloud\|box\|URL\|owner/repo\|フォルダ]` | 初期設定 (省略時は gh で private リポジトリを用意) |
+| `/session-sync:setup [onedrive\|dropbox\|gdrive\|icloud\|box\|URL\|owner/repo\|フォルダ] [--join]` | 初期設定 (省略時は gh で private リポジトリを用意。`--join` でほかの PC が使っている共有先に合流) |
 | `/session-sync:pull` | 他のデバイスのセッションと設定を取り込む |
 | `/session-sync:push` | このデバイスのセッションと設定を送る |
 | `/session-sync:list` | 共有されているセッションの一覧 |
@@ -117,6 +117,10 @@ v0.19.0 までは、セッションの中の「Remote Control への結び付き
 - 移行用の session-share は自動同期をしないので、切り替えの途中で同期が二重に動くことはありません。古い session-share (v0.17.0 以前) と session-sync が両方入っているときは、設定画面と起動時に知らせ、「古い session-share を外す」ボタンで外せます。
 - 同じ名前の npm パッケージ [session-sync](https://github.com/npow/session-sync) (Claude Code から Codex などへ会話を移すツール) とは別のものです。コマンド名・保存場所が違うので、両方入れても干渉しません。
 
+## 自動で作られたセッションを隠す (v0.28.0)
+
+プラグインの中には、セッションの要約を作るためなどに、裏で Claude を起動するものがあります。その実行もセッションとして残り、題名は「Below is a conversation log from a Claude Code coding session」のような依頼の書き出しになります。session-sync は、最初の依頼がこの書き出しで始まるもの、または別のセッションから subprocess として起動された記録があるものを「自動で作られたセッション」とみなします。1 件ずつ選んで共有したもの以外は共有先に送らず、設定画面では「自動で作られたセッション N 件を表示」ボタンの後ろに隠します。手元のファイルは消しません。
+
 ## 同時作業の警告・本文の検索・分かれたセッション
 
 ### 同じセッションを 2 つの PC で続けない (v0.26.0)
@@ -166,6 +170,7 @@ git init --bare /srv/git/claude-sessions.git
 - 初期設定の最初に接続を確かめ、失敗したら理由と確認点を表示して止まります。
 - 専用の SSH 鍵や、自己署名証明書の HTTPS サーバ用の CA 証明書を使う場合は、スクリプトの `init` に `--ssh-key <秘密鍵>` / `--ca-cert <CA 証明書>` を付けます。設定はそのデバイスにだけ保存されます (`/session-sync:setup` でその旨を伝えれば付けて実行します)。
 - 別のサーバへ引っ越すときは、新しい URL でもう一度 setup します。新しいリポジトリが空なら全体をコピーし、他のデバイスも同じコマンドで切り替えて続きから使えます。
+- 2 台の PC が別々の共有先を使っていると (片方は自前サーバ、片方は GitHub など)、ほかの PC のセッションは出てきません。取り込みタブは、共有先にほかの PC の記録が無いときに知らせます。`/session-sync:status` の「共有先:」の行で、その PC の共有先を確かめられます。移す側の PC で `/session-sync:setup <そろえる共有先の URL> --join` を実行すると合流します (v0.28.0)。前の共有先の手元コピーは `~/.ccshare/store-before-join-<日時>/` に控え、ほかの PC のセッションを取り込み、このデバイスのセッションを送り直します。前の共有先そのものは変えません。
 - 作業フォルダは git の `origin` URL で対応付けます。SSH と HTTPS の違いやポート番号は無視するので、`git@host:me/app.git` と `https://host/me/app` は同じ作業フォルダとして扱います。
 
 ## 共有されるもの・されないもの

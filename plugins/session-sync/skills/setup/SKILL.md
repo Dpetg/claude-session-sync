@@ -1,6 +1,6 @@
 ---
 description: session-sync の初期設定 (共有先の用意・取り込みまたは送信・自動同期オンまでをまとめて行う)
-argument-hint: "[onedrive|dropbox|gdrive|icloud|box | git リモート URL | owner/repo | フォルダのパス] (省略時は gh で private リポジトリを用意)"
+argument-hint: "[onedrive|dropbox|gdrive|icloud|box | git リモート URL | owner/repo | フォルダのパス] [--join] (省略時は gh で private リポジトリを用意)"
 allowed-tools: Bash(bash:*)
 disable-model-invocation: true
 ---
@@ -17,6 +17,7 @@ session-sync の初期設定を行う。スクリプトは `bash "${CLAUDE_PLUGI
      - `onedrive` / `dropbox` / `gdrive` / `icloud` / `box` なら、このデバイスでそのクラウドドライブの同期フォルダを探し、その中の `claude-sessions` フォルダを共有先にする。それ以外の文字列はフォルダのパスとして使う。
      - ユーザーが共有先を決めかねているなら、先に `RUN drives` で見つかったクラウドドライブを示し、GitHub (gh) とどちらにするか尋ねる。目安: クラウドドライブは git や GitHub のアカウントが要らず手軽。git は履歴が残り、同時に書き込んでも壊れにくい。
      - 既に別の共有先で設定済みなら、新しい共有先が空のときは手元の内容をそこへ移す (GitHub からクラウドドライブへの引っ越しなど)。
+     - 新しい共有先に、ほかのデバイスが送った別の内容が入っていて止まったときは、そのデバイスと同じ共有先にそろえたいのかを確かめてから `--join` を付けて実行し直す (ほかの PC の共有先に合流する。前の共有先の手元コピーは控え、このデバイスのセッションは送り直す)。
    - 共有先が空なら、このデバイスの設定と (今のディレクトリが git 作業フォルダなら) そのセッションを送る。データがあれば取り込む。
    - 自動同期 (起動時に pull、終了時に push) をオンにする。オンにしたくないと言われたら `--no-auto` を付ける。
    - 自前の git サーバで専用の SSH 鍵を使うなら `--ssh-key <秘密鍵のパス>`、自己署名証明書の HTTPS なら `--ca-cert <CA 証明書のパス>` を付ける。

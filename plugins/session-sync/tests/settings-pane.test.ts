@@ -967,3 +967,28 @@ test('分かれたセッションを比べて、確かめてから残すほう�
   await ui.press({ key: 'tab-forks' })
   expect(await ui.find({ type: 'Text', text: /残すセッションを選びました。/ })).toBeDefined()
 })
+
+test('自動で作られたセッションは既定で隠し、ボタンで表示できる', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  const list = SESSIONS['example.com/me/local'] as { sessions: Record<string, unknown>[] }
+  list.sessions.push({ id: 'z9-auto0000', title: 'Below is a conversation log from a Claude Code coding session.', last: '2026-12-05 10:00', local: true, shared: false, excluded: false, on: false, size: '1 KB', auto: true })
+  try {
+    stubs(on, calls)
+    await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+    await $.command.run({ command: 'session-sync-settings', args: '' })
+    await tick()
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    await ui.press({ key: 'tab-share' })
+    await ui.press({ key: 'fold-share-example.com/me/local' })
+    await tick()
+    await ui.press({ key: 'tab-share' })
+    expect(await ui.find({ key: 'session-l1-dddddddd' })).toBeDefined()
+    expect(await ui.find({ key: 'session-z9-auto0000' })).toBeUndefined()
+    await ui.press({ key: 'auto-example.com/me/local' })
+    expect(await ui.find({ key: 'session-z9-auto0000' })).toBeDefined()
+    await ui.press({ key: 'auto-example.com/me/local' })
+    expect(await ui.find({ key: 'session-z9-auto0000' })).toBeUndefined()
+  } finally {
+    list.sessions.pop()
+  }
+})
