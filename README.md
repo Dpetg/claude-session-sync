@@ -16,7 +16,12 @@ A Claude Code plugin that shares your **conversation history and settings** betw
 - `/session-sync:encrypt on` encrypts everything stored in the sync repository; the key stays on your devices ([Encrypting the sync repository](#encrypting-the-sync-repository))
 - `/session-sync:prune` removes old conversations from the sync repository and can squash its git history to reclaim space
 - `/session-sync:exclude` keeps a whole project or a single conversation out of sync, or toggle them in the `/session-sync-settings` pane
+- Hand over uncommitted changes and unpushed commits to another device and keep working (`/session-sync:worktree`, see [Handing over work in progress](#handing-over-work-in-progress))
+- Folders without git are shared without naming them, as long as they sit at the same place under your home folder on each device; their files can be handed over too
 - Plan-mode plans travel with their conversation. Pre-edit snapshots (file-history) and MCP server settings (without secret values) can be shared too
+- `/session-sync:restore` puts settings and MCP settings back to how they were before a pull changed them ([Restoring settings](#restoring-settings))
+- `/session-sync:devices` lists the devices using the sync repository with the time each last sent, and unregisters devices you no longer use ([Managing devices](#managing-devices))
+- Installed plugins and their marketplaces can be shared too, and the same plugins are installed on your other PCs ([Plugins](#plugins))
 - When a new version is out, the settings pane and the band above the prompt say so, and the pane's update button installs it ([Updating the plugin](#updating-the-plugin))
 
 Project files themselves are expected to be shared with Git. This plugin only shares Claude Code's own data.
@@ -52,8 +57,13 @@ Project files themselves are expected to be shared with Git. This plugin only sh
 | `/session-sync:push` | Push this device's conversations and settings |
 | `/session-sync:list` | List shared conversations |
 | `/session-sync:open [ID]` | Open a pulled conversation in the Claude desktop app (default: the one last updated in this project) |
+| `/session-sync:search <words>` | Search session text on this device and in the sync store |
+| `/session-sync:compare [ID] [--keep ID]` | Compare split sessions and keep one |
+| `/session-sync:active` | Sessions still open on other devices |
 | `/session-sync:verify` | Check that project files match the device that pushed last |
-| `/session-sync:items [add\|remove] <name>` | Add or remove shared settings items (e.g. `add rules`, `add mcp`, `add file-history`) |
+| `/session-sync:worktree [status\|send\|take\|clear]` | Hand work in progress (uncommitted changes and more) to another device, or take it over |
+| `/session-sync:items [add\|remove] <name>` | Add or remove shared settings items (e.g. `add rules`, `add mcp`, `add file-history`, `add plugins`) |
+| `/session-sync:plugins [push\|pull]` | List shared plugins / push or install now |
 | `/session-sync:exclude [project\|session] [target]` | Keep a project or conversation out of sync (no argument: list) |
 | `/session-sync:include project\|session [target]` | Undo an exclusion |
 | `/session-sync-settings` | Open the settings pane: toggle shared items, projects and conversations in lists and save |
@@ -79,7 +89,7 @@ A conversation from another PC that is already in the app's sidebar is not the p
 
 #### Continue a conversation from another PC
 
-The top of the settings pane's pull tab shows, for each other PC, "<PC name> のアプリの一覧": that PC's desktop app sidebar, with the same titles in the same order (v0.22.0 and later; on every push each PC writes the titles, last-used times and sections of its sidebar to `desktop/<device>.json` in the sync repository, only reading the app's data; sessions in folders without a git remote, and archived ones, are left out). Sessions that PC has not shared yet are listed by title only, with "共有を頼む" (ask to share): the next time that PC syncs (Claude Code start, each reply, exit, push, or opening the settings pane) it shares and pushes just that session. To keep unshared titles out of the sync repository, set `"desktop_list": "shared"` (shared ones only) or `"off"` in its `ccshare.json`. Below that, "そのほか、ほかの PC で最近使ったセッション" lists other conversations recently used on other PCs, newest first, reading the latest state of the sync repository each time. Find the one with the same title as the entry in the app's sidebar and press "取り込んで開く" (pull and open): it pulls the conversation to this device (or brings it up to date) and opens it in the desktop app as this device's session. A project with no folder here yet goes to the suggested folder. From the command line: `ccshare open <ID> --pull --project <key>`.
+The top of the settings pane's pull tab shows, for each other PC, "<PC name> のアプリの一覧": that PC's desktop app sidebar, with the same titles in the same order (v0.22.0 and later; on every push each PC writes the titles, last-used times and sections of its sidebar to `desktop/<device>.json` in the sync repository, only reading the app's data; sessions in git repositories without a remote, and archived ones, are left out; folders without git are listed by their place under the home folder (v0.24.0 and later)). Sessions that PC has not shared yet are listed by title only, with "共有を頼む" (ask to share): the next time that PC syncs (Claude Code start, each reply, exit, push, or opening the settings pane) it shares and pushes just that session. To keep unshared titles out of the sync repository, set `"desktop_list": "shared"` (shared ones only) or `"off"` in its `ccshare.json`. Below that, "そのほか、ほかの PC で最近使ったセッション" lists other conversations recently used on other PCs, newest first, reading the latest state of the sync repository each time. Find the one with the same title as the entry in the app's sidebar and press "取り込んで開く" (pull and open): it pulls the conversation to this device (or brings it up to date) and opens it in the desktop app as this device's session. A project with no folder here yet goes to the suggested folder. From the command line: `ccshare open <ID> --pull --project <key>`.
 
 With auto sync on (`/session-sync:auto on`), conversations are also pushed in the background after each of Claude's replies (replies in quick succession are batched for about 3 minutes). So even if the original PC goes to sleep or shuts down, everything up to the last reply is in the sync repository and can be continued elsewhere. This adds commits; shrink the history with `/session-sync:prune --squash`, or push only on exit with `/session-sync:auto --turns off`.
 
@@ -106,6 +116,29 @@ Since v0.18.0 this plugin is called **session-sync** instead of **session-share*
 - Commands are now `/session-sync:…` and the settings pane is `/session-sync-settings`.
 - The transitional session-share does not auto-sync, so sync never runs twice during the switch. If an old session-share (v0.17.0 or earlier) and session-sync are both installed, the settings pane and startup message say so, and a button removes the old one.
 - This is unrelated to the npm package [session-sync](https://github.com/npow/session-sync) (which moves conversations from Claude Code to Codex and others). Command names and storage differ, so both can be installed.
+
+## Concurrent-use warning, full-text search and split sessions
+
+### Don't continue the same session on two PCs (v0.26.0)
+
+If the same session is continued on two PCs at once, the next sync splits it into two sessions. With auto sync on (`/session-sync:auto on`), each PC writes an "open here" mark for the session to the sync store (`projects/<project>/active/<device>.json`) every time Claude replies, and removes it on exit. Other PCs read it and warn you:
+
+- In the settings pane's pull tab: "<PC> で開いたまま (最後の応答 N 分前)" (still open on <PC>, last reply N minutes ago). "取り込んで開く" and "デスクトップアプリで開く" also show a note afterwards (they still open the session).
+- When you open that session (session start): if it is still open on another PC, or the sync store has a newer continuation that is not pulled yet, both you and Claude are told.
+- When you send a prompt: if the store has not been checked for 2 minutes it is fetched, and if another PC has continued this session you get a warning. Claude tells you before starting work and asks whether to continue here. Each continuation is reported once.
+- `/session-sync:active` lists sessions still open on other PCs; `/session-sync:status` shows them too.
+
+Marks older than 12 hours since the last reply are treated as forgotten (sleep etc.) and ignored. Marks are written only for shared sessions, and not on devices with `--turns off`.
+
+### Search session text
+
+`/session-sync:search <words>` or the settings pane's "検索" (search) tab searches the text of sessions (your prompts and Claude's replies), both on this device and in the sync store (not yet pulled), and shows titles, where they are and a snippet. Words separated by spaces must all appear (case-insensitive). `--tools` also searches tool input and output (commands run, file contents read). Results open with "デスクトップアプリで開く" or "取り込んで開く".
+
+### Compare split sessions and keep one
+
+Sessions split by being continued on two PCs are found by `/session-sync:compare` or the settings pane's "分かれたセッション" (split sessions) tab. Split versions keep the same message IDs up to the split, so splits from earlier versions are found too. It shows how much is shared (the last message before the split) and, for each version, the prompts and last reply written after the split and which PC it came from.
+
+"これを残す" (keep this; `/session-sync:compare <ID> --keep <ID to keep>`) moves the other versions to `~/.ccshare/trash/<time>/` on this device and removes them from the sync store. Copies on other PCs are not deleted, but are not shared again unless continued there (the same mark as prune). Move a file back from the trash to undo. Versions still open on another PC, or possibly open on this device, are refused until closed (`--force` if the mark is stale).
 
 ## Using a cloud drive
 
@@ -147,6 +180,10 @@ git init --bare /srv/git/claude-sessions.git
 | Plan-mode plans (`~/.claude/plans/`, only those of shared conversations) | Projects and conversations you `exclude` |
 | Pre-edit snapshots (`~/.claude/file-history/`, after `items add file-history`) | Snapshots that contain secrets |
 | MCP servers (`~/.claude.json`, after `items add mcp`, secret values removed) | MCP env and header values |
+| Files in `~/.claude` that `settings.json` runs (such as a status line script) | Plugin contents (each PC installs them with the official `claude plugin install`) |
+| Installed plugins and marketplaces (after `items add plugins`) | Project- and local-scope plugins |
+
+When `settings.json` runs a file inside `~/.claude` (such as `~/.claude/statusline-command.sh` made by `/statusline`), that file is shared with the settings too, executable bit included.
 
 For settings that must differ per OS (such as a statusLine command), put them in `config/settings.windows.json`, `settings.mac.json` or `settings.linux.json` in your sync repository. They override the shared settings on that OS only.
 
@@ -171,6 +208,59 @@ For settings that must differ per OS (such as a statusLine command), put them in
   - All `env` and `headers` values, and fields whose names look secret (token, secret, password, api_key ...), are pushed as `[REDACTED:<name>]`. `${API_KEY}`-style references are kept.
   - On pull, a redacted value is filled from the same server on this device. If it is missing there, the server is not added and the missing values are listed; add it once with `claude mcp add` and it syncs from then on. Referencing per-device environment variables with `${VAR}` works best.
   - Servers sync one by one: a server removed on one device is removed on the other, and when both devices changed a server, the local one is kept. `~/.claude.json` is backed up to `~/.ccshare/backup-claude-json/` before it is changed. Changes take effect the next time Claude Code starts.
+
+## Restoring settings
+
+Before a pull overwrites settings in `~/.claude` (settings.json, CLAUDE.md, skills, added items), the previous state is saved in `~/.ccshare/backup/<time>/` (the latest 10). Before MCP settings are changed, `~/.claude.json` is saved in `~/.ccshare/backup-claude-json/`.
+
+```
+/session-sync:restore              # list the backups
+/session-sync:restore latest       # go back to before the last pull
+/session-sync:restore <ID>         # go back to a chosen backup
+/session-sync:restore <ID> --share # also send it, so other devices get it on their next pull
+```
+
+The settings pane (`/session-sync-settings`) has the same in its "Devices and restore" tab.
+
+- The state before restoring is saved too, so a restore can be undone.
+- Items a pull added (for example `rules` after it was shared) are removed by the restore.
+- Without `--share` the restored settings stay on this device only. Pulls leave them alone until another device changes the shared settings; then pulls apply again (after another backup).
+- For MCP, only the MCP server settings in `~/.claude.json` are restored (sign-in data and the rest stay). Restored MCP settings are sent to other devices on the next push.
+- Restart Claude Code to be sure restored settings take effect.
+
+## Managing devices
+
+```
+/session-sync:devices                   # devices using the sync repository, and when each last sent
+/session-sync:devices remove <name>     # unregister a device you no longer use
+/session-sync:devices rename <new name> # rename this device
+```
+
+The "Devices and restore" tab of the settings pane shows the same. Devices that have not sent anything for 30 days are marked.
+
+- Each device writes `devices/<name>.json` (name, OS, plugin version, time) whenever it sends something (not on pull only). Devices on versions before v0.25.0 still appear, found from project and pushed-session records.
+- Unregistering removes only that device's records (desktop app list, project paths, share requests, pushed-session records). **Shared sessions stay.** If that device syncs again, it registers itself again.
+- This device itself cannot be unregistered.
+
+
+## Handing over work in progress
+
+- On another device, pull tells you that work in progress is waiting. `/session-sync:worktree take` (or "引き継ぐ" in the settings pane's 取り込み tab) switches to the same branch and commit, then applies the changes; unpushed commits come along. "取り込んで開く" also takes over the files of the device that sent that conversation when nothing is changed locally.
+- If the receiving device has uncommitted changes of its own, take stops without touching anything. `take --force` stashes them first (`git stash pop` brings them back). If it sits on another commit, the changes are applied on top (conflicts get `<<<<<<<` markers).
+- For folders without git, the files themselves are handed over. Local files with different content are backed up to `~/.ccshare/backup-worktree/<time>/` before being overwritten; files that exist only locally are never deleted.
+- Ignored files (`.env`, `node_modules/`, `.ccshareignore`) and files containing secrets are not sent (unless `secrets warn`). Limits: 10 MB per file, 50 MB in total, 2000 files.
+- Folders without git get a key from their place under your home folder, such as `folder/Documents/notes`. The home folder itself is never used as a project.
+## Plugins
+
+Turn it on with `/session-sync:items add plugins` (or "plugins" in the settings pane's first tab) to keep the same plugins on every PC. It is off by default, since it installs code on your other PCs.
+
+- What is pushed is the names of the plugins you installed at user scope and the marketplaces they came from (GitHub, a git URL, or a folder). Plugin contents are not pushed: the pulling PC runs the official `claude plugin marketplace add` and `claude plugin install`. Enabled or disabled state already travels in `settings.json` as `enabledPlugins`.
+- A marketplace added under a different name on another PC is matched by its source. A folder marketplace uses the folder at the same place under the home folder (if it is missing, the plugin is skipped with a note).
+- A plugin uninstalled on one PC is uninstalled on the others.
+- At Claude Code start, auto sync installs them in the background and reports the result the next time you start. Run `/reload-plugins` or reopen to use them.
+- On a PC without the `claude` command, nothing is installed and the commands to run are printed.
+- session-sync itself, project-scope plugins (they live in the project's `.claude/settings.json`, shared by Git) and local-scope plugins are left out.
+- `/session-sync:plugins` lists the shared plugins and what the next pull will install or uninstall.
 
 ## Secrets
 
@@ -228,7 +318,7 @@ Every push commits the latest version of each changed conversation, so the repos
 
 Claude Code stores each conversation in `~/.claude/projects/<encoded working directory>/<session id>.jsonl`, and `--resume` looks in the folder that matches the current directory. Copying the files to a device where the project lives at a different path therefore does not work.
 
-When pushing, session-sync replaces absolute paths inside conversations (the project root and your home directory) with `{{CCSHARE_PROJECT}}` and `{{CCSHARE_HOME}}`. When pulling, it puts that device's paths back and writes the conversation into the right folder. Projects are matched across devices by their git `origin` URL; for projects without a remote, give them a shared name with `link --key`.
+When pushing, session-sync replaces absolute paths inside conversations (the project root and your home directory) with `{{CCSHARE_PROJECT}}` and `{{CCSHARE_HOME}}`. When pulling, it puts that device's paths back and writes the conversation into the right folder. Projects are matched across devices by their git `origin` URL; folders without git are matched by their place under your home folder (for git without a remote, or a folder in a different place, give them a shared name with `link --key`).
 
 Claude Code cuts that folder name at 200 characters and adds a short hash when the working directory's path is long; session-sync uses the same name. On Windows, session-sync reads and writes paths longer than 260 characters even when Windows' long path setting is off, and runs git with `core.longpaths`. Other tools you use on those folders may still need [long paths turned on](https://learn.microsoft.com/windows/win32/fileio/maximum-file-path-limitation).
 
@@ -246,9 +336,12 @@ bash tests/folder.sh          # cloud drive (synced folder): sharing, conflict c
 bash tests/setup.sh           # setup with no argument (creates the repository with gh)
 bash tests/large.sh           # splitting large conversations, and recovering from a rejected push
 bash tests/linked.sh          # exclusions, and sharing plans, snapshots and MCP settings
+bash tests/plugins.sh         # sharing plugins, and files that settings.json runs
 bash tests/choose.sh          # the listing (choices) and apply commands behind the settings pane and /session-sync:choose
+bash tests/concurrent.sh      # concurrent-use warning, full-text search, comparing and tidying split sessions
 bash tests/update.sh          # checking for and installing a new plugin version (claude plugin update)
 bash tests/rename.sh          # switching over from the old name session-share
+bash tests/devices.sh          # restoring settings, device list, unregister, rename
 bash tests/longpath.sh        # working directories whose folder name passes 200 characters
 bash tests/encrypt.sh          # encryption, key transfer, concurrent pushes, mixing with old versions (needs pip install cryptography)
 (cd plugins/session-sync && claude plugin test)   # the settings pane (a mod): toggling and saving

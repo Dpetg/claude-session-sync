@@ -3,7 +3,7 @@
 All notable changes to session-sync (formerly session-share), newest first. Japanese: [CHANGELOG.ja.md](CHANGELOG.ja.md).
 When you bump the version in `plugins/session-sync/.claude-plugin/plugin.json`, add a heading for it to both this file and CHANGELOG.ja.md (a test checks this). Once it reaches main, a tag and a GitHub release for that version are created automatically.
 
-## [0.27.0] - 2026-12-29
+## [0.27.0] - 2026-12-30
 
 ### Fixed
 - Sessions from a deeply nested working directory were invisible to Claude Code after a pull. Claude Code cuts folder names under `~/.claude/projects` at 200 characters and appends a hash; session-sync wrote the full name, so `--resume` and the Desktop app could not find them. session-sync now uses the same folder name as Claude Code (checked against claude 2.1.358).
@@ -12,6 +12,28 @@ When you bump the version in `plugins/session-sync/.claude-plugin/plugin.json`, 
 
 ### Added
 - This changelog, and automatic tags and GitHub releases when the version is bumped.
+
+## [0.26.0] - 2026-12-29
+
+- Warns when a session is still open on another device: on open, at startup and when asking another PC to share (`active`).
+- Search session text on this device and in the store (`search`, and the Search tab in the settings pane).
+- Compare sessions that diverged and pick the one to keep (`compare`, and the Diverged sessions tab).
+
+## [0.25.0] - 2026-12-29
+
+- `/session-sync:restore` puts settings and MCP settings back to how they were before a pull.
+- `/session-sync:devices` lists the devices using the store and when each last pushed, unregisters devices you no longer use, and renames this device.
+
+## [0.24.0] - 2026-12-29
+
+- Hand over work in progress (uncommitted changes, new files and unpushed commits) to another PC (`worktree send` / `take`; `items add worktree` sends on every push). The Pull tab has a "take over" button, and "pull and open" also takes the files when there are no local changes.
+- Folders without git are shared by their place under the home folder, with no name needed, and link to the same place on other devices automatically.
+
+## [0.23.0] - 2026-12-29
+
+- `items add plugins` (off by default): user-scope plugins and their marketplaces are installed on other PCs with the official `claude plugin` commands, and removed there when removed here.
+- Files under `~/.claude` that settings.json uses (such as a status line script) are shared with the settings.
+- `/session-sync:plugins` lists them, and pushes or installs now.
 
 ## [0.22.0] - 2026-12-28
 

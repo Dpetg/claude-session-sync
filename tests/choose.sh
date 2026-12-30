@@ -23,7 +23,7 @@ python3 - "$T/c.json" <<'PY' || fail "choices の内容"
 import json, sys
 s = json.load(open(sys.argv[1]))
 items = {i["name"]: i["on"] for i in s["items"]}
-assert items == {"plans": True, "file-history": False, "mcp": False, "rules": False}, items
+assert items == {"plans": True, "file-history": False, "mcp": False, "plugins": False, "worktree": False, "rules": False}, items
 assert "settings.json" in s["always_shared"]
 p = s["projects"]
 assert [x["key"] for x in p] == ["example.com/me/demo"] and p[0]["shared"] == 2 and not p[0]["excluded"], p
