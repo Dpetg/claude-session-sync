@@ -103,6 +103,8 @@ v0.19.0 までは、セッションの中の「Remote Control への結び付き
 - 更新するのは、ボタンを押したとき (または `/session-sync:update` を実行したとき) だけです。中では Claude Code の公式のコマンド `claude plugin marketplace update claude-session-sync` と `claude plugin update session-sync@claude-session-sync` を実行します。
 - `claude` コマンドは PATH から探し、無ければ今動いている Claude Code (デスクトップアプリに入っているものを含む) を使います。どちらも見つからないときは、設定画面に手で更新する手順を出します。ターミナル (Windows は PowerShell) で上の 2 行を実行し、`/reload-plugins` と打つか、アプリを開き直してください。`claude` コマンドは [Claude Code のセットアップ](https://code.claude.com/docs/en/setup) から入れられます。
 
+- 版ごとの変更は [CHANGELOG.ja.md](CHANGELOG.ja.md) にあります。v0.27.0 からは版ごとの[リリース](https://github.com/Dpetg/claude-session-sync/releases)もあります。
+
 ### session-share から名前が変わりました
 
 このプラグインは v0.18.0 で **session-share** から **session-sync** に名前が変わりました (リポジトリは `Dpetg/claude-session-sync`。前の URL は GitHub が転送します)。すでに session-share を入れているデバイスは、いつもどおり更新するだけで切り替わります。
@@ -324,12 +326,15 @@ Claude Code はセッションを `~/.claude/projects/<作業ディレクトリ�
 
 session-sync は、送るときにセッションの中の絶対パス (作業フォルダのルートとホーム) を `{{CCSHARE_PROJECT}}` / `{{CCSHARE_HOME}}` に置き換え、受け取るときにそのデバイスのパスに戻して正しいフォルダに置きます。作業フォルダはデバイス間で git の `origin` URL によって対応付けます。git の無いフォルダはホームからの位置で対応付けます (remote の無い git や、違う位置に置いたフォルダは `link --key` で名前を付ける)。
 
+作業フォルダのパスが長いと、Claude Code はこのフォルダ名を 200 文字で切って短いハッシュを付けます。session-sync も同じ名前を使います。Windows では、Windows の「長いパス」の設定がオフでも、260 文字を超えるパスを読み書きし、git も `core.longpaths` で動かします。ただし、そのフォルダを扱うほかのツールには[長いパスの設定](https://learn.microsoft.com/ja-jp/windows/win32/fileio/maximum-file-path-limitation)が要ることがあります。
+
 同期の状態はセッションごとに「最後に同期した版」のハッシュで管理します。片方だけが進んでいれば上書きし、両方で進んでいれば相手側の版を別 ID のセッションとして取り込みます。
 
 ## テスト
 
 ```
-python3 tests/test_paths.py   # Windows / macOS / Linux のパス変換
+python3 tests/test_paths.py   # Windows / macOS / Linux のパス変換と、長いパスのフォルダ名
+python3 tests/test_changelog.py  # 変更履歴に plugin.json の版があるか
 bash tests/e2e.sh             # 2台のデバイスを模した push / pull / 競合 / 自動同期
 bash tests/self_hosted.sh     # 自己署名証明書の HTTPS git サーバと、共有先の引っ越し
 bash tests/features.sh        # 秘密情報の伏せ字、メモリの共有、prune と squash
@@ -343,6 +348,7 @@ bash tests/concurrent.sh      # 同時作業の警告、本文の検索、分か
 bash tests/update.sh          # プラグインの新しい版の確認と更新 (claude plugin update)
 bash tests/rename.sh          # 旧名 session-share からの切り替え
 bash tests/devices.sh          # 設定を元に戻す・デバイスの一覧・登録解除・名前の変更
+bash tests/longpath.sh        # フォルダ名が 200 文字を超える作業フォルダ
 bash tests/encrypt.sh          # 共有先の暗号化・鍵の受け渡し・同時の更新・古い版との混在 (要 pip install cryptography)
 (cd plugins/session-sync && claude plugin test)   # 設定画面 (mods) の操作と保存
 (cd plugins/session-share && claude plugin test)  # 移行用の画面

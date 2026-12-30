@@ -145,12 +145,71 @@ def under(child, root):
     return c == r or c.startswith(r + "/")
 
 
+# Claude Code はフォルダ名が 200 文字を超えると、200 文字で切ってハッシュを付ける (claude 2.1.358 で確認)
+MAX_PROJECT_DIR = 200
+
+
+def _js_hash36(s):
+    """Claude Code の短いハッシュ: UTF-16 の単位ごとの h = h*31 + c (32 ビット)、絶対値の 36 進。"""
+    h = 0
+    for ch in s:
+        o = ord(ch)
+        units = (0xD800 + ((o - 0x10000) >> 10), 0xDC00 + ((o - 0x10000) & 0x3FF)) if o > 0xFFFF else (o,)
+        for c in units:
+            h = (h * 31 + c) & 0xFFFFFFFF
+    if h >= 0x80000000:
+        h -= 0x100000000
+    h = abs(h)
+    out = ""
+    while True:
+        h, r = divmod(h, 36)
+        out = "0123456789abcdefghijklmnopqrstuvwxyz"[r] + out
+        if not h:
+            return out
+
+
+def encode_project_dir_full(cwd):
+    """英数字以外を - に置き換えた、切り詰める前の名前 (JavaScript と同じく、絵文字などは 2 文字の - になる)。"""
+    return "".join(ch if ch.isascii() and ch.isalnum() else ("--" if ord(ch) > 0xFFFF else "-") for ch in str(cwd))
+
+
 def encode_project_dir(cwd):
-    """Claude Code が ~/.claude/projects/ 以下に使うディレクトリ名 (英数字以外を - に置換)。"""
-    return re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
+    """Claude Code が ~/.claude/projects/ 以下に使うディレクトリ名。
+    英数字以外を - に置き換え、200 文字を超えるときは 200 文字で切って -<ハッシュ> を付ける。"""
+    full = encode_project_dir_full(cwd)
+    if len(full) <= MAX_PROJECT_DIR:
+        return full
+    return "{}-{}".format(full[:MAX_PROJECT_DIR], _js_hash36(str(cwd)))
+
+
+def long_path(p):
+    """Windows で 260 文字を超えるパスも読み書きできるよう、拡張パス (\\\\?\\...) にする。
+    Windows の「長いパス」設定がオフでも使える。ほかの OS ではそのまま。"""
+    if not is_windows():
+        return Path(p)
+    s = str(p)
+    if s.startswith("\\\\?\\"):
+        return Path(s)
+    s = os.path.abspath(s)
+    if s.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + s[2:])
+    return Path("\\\\?\\" + s)
+
+
+def projects_dir():
+    """~/.claude/projects (Windows では長いパスのまま扱える形)。"""
+    return long_path(claude_dir() / "projects")
+
+
+def project_dir(cwd):
+    """作業フォルダ cwd のセッションを Claude Code が置く場所。"""
+    return projects_dir() / encode_project_dir(cwd)
 
 
 def run(cmd, cwd=None, check=True):
+    if is_windows() and cmd and cmd[0] == "git":
+        # 共有先の中のパスが 260 文字を超えても git が扱えるようにする (Git for Windows の既定はオフ)
+        cmd = ["git", "-c", "core.longpaths=true"] + list(cmd[1:])
     # 認証の入力待ちで止まらないようにする (フックから呼ばれることもある)
     r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
                        env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
@@ -1451,10 +1510,10 @@ MANIFEST_MAX = int(os.environ.get("CCSHARE_MANIFEST_MAX") or 20000)
 def walk_files(root, pats, limit=MANIFEST_MAX):
     """git の無いフォルダのファイル (root からの相対パス、/ 区切り)。除外するフォルダの中には入らない。
     多すぎるときは limit 件で打ち切る。"""
-    root = Path(root)
+    top = str(long_path(root))  # Windows で 260 文字を超えるフォルダの中も見る
     out = []
-    for d, dirs, names in os.walk(str(root)):
-        rd = os.path.relpath(d, str(root)).replace("\\", "/")
+    for d, dirs, names in os.walk(top):
+        rd = os.path.relpath(d, top).replace("\\", "/")
         rd = "" if rd == "." else rd + "/"
         dirs[:] = sorted(x for x in dirs if x != ".git" and not ignored(rd + x + "/", pats)
                          and not os.path.islink(os.path.join(d, x)))
@@ -1483,7 +1542,7 @@ def build_manifest(root):
         git = None
     files = {}
     for rel in sorted(rels):
-        p = root / rel
+        p = long_path(root / rel)  # Windows で 260 文字を超えるファイルも比べる
         if ignored(rel, pats) or not p.is_file():
             continue
         files[rel] = file_digest(p)
@@ -1969,7 +2028,7 @@ def first_cwd(p):
 def local_sessions(root):
     """root 以下で開かれたローカルのセッション: {id: (jsonl パス, cwd)}"""
     out = {}
-    pdir = claude_dir() / "projects"
+    pdir = projects_dir()
     if not pdir.is_dir():
         return out
     for d in pdir.iterdir():
@@ -2044,7 +2103,7 @@ def state_key(key, sid):
 
 def memory_dir(root):
     """Claude Code が作業フォルダごとに書き溜める自動メモリの場所。"""
-    return claude_dir() / "projects" / encode_project_dir(root) / "memory"
+    return project_dir(root) / "memory"
 
 
 def push_files(cfg, state, ns, key, files, st_dir, mapper):
@@ -3287,10 +3346,52 @@ def cmd_devices(args):
     print("* はこのデバイス。使わなくなったデバイスは `/session-sync:devices remove <名前>` で登録解除できます。")
 
 
+def merge_dir(src, dst):
+    """src の中身を dst へ移す。両方にあるファイルは新しいほうを残す。"""
+    dst.mkdir(parents=True, exist_ok=True)
+    for p in list(src.iterdir()):
+        t = dst / p.name
+        if p.is_dir() and t.is_dir():
+            merge_dir(p, t)
+            continue
+        if t.exists():
+            if p.stat().st_mtime <= t.stat().st_mtime:
+                shutil.rmtree(str(p)) if p.is_dir() else p.unlink()
+                continue
+            shutil.rmtree(str(t)) if t.is_dir() else t.unlink()
+        os.replace(str(p), str(t))
+    try:
+        src.rmdir()
+    except OSError:
+        pass
+
+
+def fix_long_project_dirs(roots=()):
+    """v0.22 までは、200 文字を超える作業フォルダのセッションを切り詰めない名前のフォルダに書いていて、
+    Claude Code からは見えなかった。Claude Code が使う名前のフォルダへ移す。移した数を返す。"""
+    pdir = projects_dir()
+    if not pdir.is_dir():
+        return 0
+    cwds = set(str(r) for r in roots if r)
+    for d in pdir.iterdir():
+        if len(d.name) > MAX_PROJECT_DIR and d.is_dir():
+            c = next((c for c in (first_cwd(f) for f in d.glob("*.jsonl")) if c), None)
+            if c:
+                cwds.add(c)
+    moved = 0
+    for c in cwds:
+        old, new = pdir / encode_project_dir_full(c), project_dir(c)
+        if old.name != new.name and old.is_dir():
+            merge_dir(old, new)
+            moved += 1
+    return moved
+
+
 def pull_sessions(cfg, state, key, root, skip=()):
     st = store_path(cfg) / "projects" / safe_key(key) / "sessions"
     if not st.is_dir():
         return 0, []
+    fix_long_project_dirs([root])
     have = local_sessions(root)
     mapper = PathMapper(root, aliases=root_aliases(root, [c for _f, c in have.values()]))
     to_store = store_converter(mapper, SecretFilter(secret_mode(cfg)), slimmer(cfg))
@@ -3313,7 +3414,7 @@ def pull_sessions(cfg, state, key, root, skip=()):
             continue
         fork_obj = lambda o, fid=fid, sid=sid: rename_session(to_local(o), sid, fid)
         text = convert_jsonl(stored, fork_obj)
-        dst = claude_dir() / "projects" / encode_project_dir(first_cwd_from_text(text) or root) / (fid + ".jsonl")
+        dst = project_dir(first_cwd_from_text(text) or root) / (fid + ".jsonl")
         write_text(dst, text)
         state["sessions"][state_key(key, fid)] = "conflict-copy"
         state.setdefault("forks", {})[state_key(key, fid)] = {"of": sid, "at": now()}
@@ -3354,7 +3455,7 @@ def pull_sessions(cfg, state, key, root, skip=()):
                 # 両方で進んでいる: ストア側を別セッションとして取り込み、手元はそのまま残す
                 fid = str(uuid.uuid5(FORK_NS, sid + S))
                 fork_obj = lambda o, fid=fid, sid=sid: rename_session(to_local(o), sid, fid)
-                dst = claude_dir() / "projects" / encode_project_dir(cwd) / (fid + ".jsonl")
+                dst = project_dir(cwd) / (fid + ".jsonl")
                 write_text(dst, convert_jsonl(stored, fork_obj))
                 copy_session_dir(src.with_suffix(""), dst.with_suffix(""), fork_obj)
                 state["sessions"][state_key(key, sid)] = S
@@ -3363,7 +3464,7 @@ def pull_sessions(cfg, state, key, root, skip=()):
                 continue
             dst = f
         else:
-            dst = claude_dir() / "projects" / encode_project_dir(cwd) / (sid + ".jsonl")
+            dst = project_dir(cwd) / (sid + ".jsonl")
             state.setdefault("pulled", {})[state_key(key, sid)] = 1
         write_text(dst, local_text)
         copy_session_dir(src.with_suffix(""), dst.with_suffix(""), to_local)
@@ -4118,7 +4219,7 @@ def tail_time(p):
 def local_projects(cfg):
     """このデバイスで Claude Code を使ったフォルダを、作業フォルダごとにまとめる。
     {キー: {"key", "root", "count": セッションの数}}。フォルダが消えているものは除く。"""
-    pdir = claude_dir() / "projects"
+    pdir = projects_dir()
     out = {}
     seen = {}
     for d in sorted(pdir.iterdir()) if pdir.is_dir() else []:
@@ -4581,7 +4682,7 @@ def cmd_shared(args):
 
 def find_local_session(target):
     """このデバイスの ~/.claude/projects からセッションを探す: (ID, jsonl パス, cwd)。ID の先頭の数文字でもよい。"""
-    pdir = claude_dir() / "projects"
+    pdir = projects_dir()
     hits = {}
     if pdir.is_dir() and target:
         for d in pdir.iterdir():
@@ -6216,7 +6317,7 @@ def search_sessions(cfg, query, limit=20, project=None, tools=False, local_only=
         raise RuntimeError("探す言葉を指定してください。")
     rows, seen = [], set()
     roots = dict((cfg or {}).get("projects", {}))
-    pdir = claude_dir() / "projects"
+    pdir = projects_dir()
     keys_for = {}
     for d in sorted(pdir.iterdir()) if pdir.is_dir() else ():
         if not d.is_dir():
@@ -6339,7 +6440,7 @@ def first_message_uuid(path):
 
 def fork_groups(cfg=None, project=None):
     """このデバイスの、分かれたセッションのまとまり: [[(ID, パス, cwd), ...]] (2 つ以上)"""
-    pdir = claude_dir() / "projects"
+    pdir = projects_dir()
     by = {}
     for d in sorted(pdir.iterdir()) if pdir.is_dir() else ():
         if not d.is_dir():
