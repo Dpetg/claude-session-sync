@@ -38,6 +38,7 @@ import os
 import platform
 import re
 import shutil
+import time
 import socket
 import struct
 import subprocess
@@ -2600,6 +2601,8 @@ def push_sessions(cfg, state, key, root, report=None, shared=None):
     for sid, (f, _cwd) in sorted(sessions.items()):
         if sid in excluded or (only is not None and sid not in only and conflict_base(sid) not in only):
             continue
+        if (only is None or (sid not in only and conflict_base(sid) not in only)) and auto_generated(f):
+            continue  # 要約用などに自動で作られたセッションは送らない (選んで共有したものは送る)
         if section_name(sid):
             names[sid] = section_name(sid)
         filt = SecretFilter(mode)
@@ -3488,12 +3491,17 @@ def cmd_init(args):
                     run(["git", "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*"], cwd=st, check=False)
                     target = "origin/" + remote_default_branch(st)
                     same = run(["git", "merge-base", "--is-ancestor", "HEAD", target], cwd=st, check=False)
-                    if same.returncode != 0:
+                    if same.returncode != 0 and not getattr(args, "join", False):
                         run(["git", "remote", "set-url", "origin", cur], cwd=st)
-                        sys.exit("ccshare: 新しい共有先 {} には別の内容が入っています。空のリポジトリか、"
-                                 "他のデバイスが引っ越しに使ったリポジトリを指定してください。".format(args.remote))
-                    run(["git", "merge", "-q", "--ff-only", target], cwd=st)
-                    run(["git", "branch", "-q", "--set-upstream-to=" + target], cwd=st, check=False)
+                        sys.exit("ccshare: 新しい共有先 {} には、ほかのデバイスが送った別の内容が入っています。\n"
+                                 "  そのデバイスと同じ共有先を使うなら、--join を付けてもう一度実行してください\n"
+                                 "  (例: setup {} --join)。このデバイスのセッションは手元に残っているので、"
+                                 "合流した後に送り直します。".format(args.remote, args.remote))
+                    if same.returncode != 0:
+                        join_store(cfg, st, cur, target)
+                    else:
+                        run(["git", "merge", "-q", "--ff-only", target], cwd=st)
+                        run(["git", "branch", "-q", "--set-upstream-to=" + target], cwd=st, check=False)
                 print("共有先を変更しました: {} -> {}".format(cur, args.remote))
             elif not cur:
                 run(["git", "remote", "add", "origin", args.remote], cwd=st)
@@ -3520,6 +3528,34 @@ def cmd_init(args):
         if r.returncode != 0:
             sys.exit("ccshare: 共有先への push に失敗しました:\n{}\n\n{}".format(r.stderr.strip(), REMOTE_HINTS))
     print("初期化しました: ストア={} ({}) デバイス={}".format(st, args.backend, cfg["device"]))
+
+
+def join_store(cfg, st, old_url, target):
+    """中身の違う共有先 (ほかのデバイスが使っている共有先) に合流する。前の共有先の手元コピーは
+    ~/.ccshare/store-before-join-<時刻>/ に控え、新しい共有先の内容に置き換える。このデバイスのセッションは
+    手元 (~/.claude) にあるので、次の push で新しい共有先へ送り直す。前の共有先だけにある、除外の設定は引き継ぐ。"""
+    backup = ccshare_dir() / ("store-before-join-" + time.strftime("%Y%m%d-%H%M%S"))
+    shutil.copytree(str(st), str(backup), symlinks=True)
+    old_opts = load_json(st / "ccshare.json", {}) or {}
+    run(["git", "checkout", "-q", "-B", target.split("/", 1)[1], target], cwd=st)
+    run(["git", "reset", "-q", "--hard", target], cwd=st)
+    run(["git", "clean", "-q", "-fdx"], cwd=st, check=False)
+    run(["git", "branch", "-q", "--set-upstream-to=" + target], cwd=st, check=False)
+    opts = load_json(st / "ccshare.json", {}) or {}
+    oex = old_opts.get("exclude") or {}
+    if oex:
+        ex = opts.setdefault("exclude", {})
+        ex["projects"] = sorted(set(ex.get("projects", [])) | set(oex.get("projects", [])))
+        for k, ids in (oex.get("sessions") or {}).items():
+            ex.setdefault("sessions", {})[k] = sorted(set(ex.get("sessions", {}).get(k, [])) | set(ids))
+        save_json(st / "ccshare.json", opts)
+    # 前の共有先で送った記録は、新しい共有先には当てはまらない (残すと、共有先の方が新しいと見て上書きしかねない)
+    state = load_state()
+    state["sessions"] = {}
+    save_state(state)
+    print("ほかのデバイスが使っている共有先に合流しました。前の共有先の手元コピーは {} に控えました"
+          " (前の共有先そのものは消していません)。".format(backup))
+    print("  このデバイスのセッションは、次の push で新しい共有先へ送ります。")
 
 
 GH_DEFAULT_REPO = "claude-sessions"
@@ -3640,7 +3676,7 @@ def cmd_setup(args):
             or cfg["store"]))
     else:
         init = argparse.Namespace(store=None, backend="git", remote=None, device=args.device,
-                                  ssh_key=args.ssh_key, ca_cert=args.ca_cert)
+                                  ssh_key=args.ssh_key, ca_cert=args.ca_cert, join=args.join)
         if not t:
             init.remote = gh_repo(args.name or GH_DEFAULT_REPO)
         elif t.lower() in DRIVE_ALIASES:
@@ -3669,6 +3705,9 @@ def cmd_setup(args):
         else:
             print("共有先にデータがあるので、取り込みます (2台目以降)。")
             cmd_pull(argparse.Namespace(cmd="pull", **vars(sync)))
+            if args.join:
+                print("合流した共有先へ、このデバイスのセッションを送ります。")
+                cmd_push(argparse.Namespace(cmd="push", **dict(vars(sync), all=True)))
     if not args.no_auto:
         cmd_auto(argparse.Namespace(state="on", turns=None))
 
@@ -3791,6 +3830,7 @@ def cmd_status(args):
     cfg = load_config()
     print("デバイス: {} ({})".format(cfg["device"], os_name()))
     print("ストア:   {} [{}]".format(cfg["store"], cfg.get("backend")))
+    print("共有先:   {}".format(store_label(cfg)))
     enc = store_encryption(cfg)
     print("暗号化:   {}".format(("オン (鍵の指紋 {}{})".format(enc.get("key_id"), "" if load_key() else ", このデバイスに鍵なし"))
                               if enc else "オフ"))
@@ -4096,6 +4136,60 @@ def quick_title(p):
     return (title or prompt or "").strip().replace("\n", " ")[:80]
 
 
+# 自動で作られたセッション: ほかのプラグインのフックなどが、要約を作るために裏で Claude を起動してできたもの。
+# 人が書いたセッションではないので、既定では一覧に出さず、共有先にも送らない (選んで共有したものは送る)。
+# 見分け方 (どちらか): 最初の依頼が下の決まった書き出し / 別のセッションから subprocess で起動された記録がある。
+AUTO_PROMPTS = (
+    "Below is a conversation log from a Claude Code coding session.",
+)
+_auto_cache = {}
+
+
+def auto_generated(p):
+    """p のセッションが、人ではなくプログラムが作ったものか (先頭の数十行だけ読む)。"""
+    files = [p] if Path(p).exists() else part_files(p)
+    if not files:
+        return False
+    try:
+        stt = files[0].stat()
+        ck = (str(files[0]), stt.st_mtime, stt.st_size)
+    except OSError:
+        return False
+    if ck in _auto_cache:
+        return _auto_cache[ck]
+    res = False
+    try:
+        with open(files[0], encoding="utf-8", errors="replace") as fh:
+            for i, line in enumerate(fh):
+                if i > 80:
+                    break
+                compact = line.replace(" ", "")
+                if '"type":"derived-from"' in compact:
+                    try:
+                        d = json.loads(line)
+                        if any(isinstance(s, dict) and s.get("via") == "subprocess" for s in d.get("sessions") or []):
+                            res = True
+                            break
+                    except ValueError:
+                        pass
+                elif '"type":"user"' in compact and '"isMeta":true' not in compact:
+                    try:
+                        c = json.loads(line).get("message", {}).get("content")
+                    except ValueError:
+                        continue
+                    if isinstance(c, list):
+                        if any(isinstance(x, dict) and x.get("type") == "tool_result" for x in c):
+                            continue
+                        c = "".join(str(x.get("text", "")) for x in c if isinstance(x, dict))
+                    if isinstance(c, str) and c.strip():
+                        res = c.lstrip().startswith(AUTO_PROMPTS)
+                        break
+    except OSError:
+        pass
+    _auto_cache[ck] = res
+    return res
+
+
 def tail_time(p):
     """セッションの最後の timestamp (ファイルの末尾だけ読む)。"""
     files = [p] if p.exists() else part_files(p)
@@ -4269,6 +4363,7 @@ def session_list(cfg, key, root=None):
             "size": human(lp.stat().st_size if lp else stored_size(sp)) if src else "",
             "section": (section_name(sid) if lp is not None else None) or names.get(sid),
             "active": {"device": busy[sid][0][0], "ago": ago(busy[sid][0][1])} if sid in busy else None,
+            "auto": bool(src) and auto_generated(src),
         })
     rows.sort(key=lambda r: r["last"], reverse=True)
     linked = key in cfg.get("projects", {})
@@ -5579,7 +5674,7 @@ def recent_sessions(cfg, limit=8):
         who = last_pushers(cfg, key)
         excluded = excluded_sessions(cfg, key)
         for sid, f in stored_sessions(d / "sessions").items():
-            if sid in excluded:
+            if sid in excluded or auto_generated(f):
                 continue
             dev, at = who.get(sid, (None, None))
             rows.append({"key": key, "id": sid, "last": tail_time(f) or at or "", "device": dev, "f": f})
@@ -5619,7 +5714,19 @@ def cmd_recent(args):
         for i in worktree_pending(cfg, state, key):
             wt.append({"key": key, "root": root, "device": i.get("device"), "time": i.get("time"),
                        "summary": worktree_summary(i), "branch": i.get("branch")})
-    print_json({"device": device_id(cfg), "apps": apps, "sessions": rows, "worktree": wt})
+    me = safe_key(device_id(cfg))
+    others = sorted(d["device"] for k, d in known_devices(cfg).items() if k != me)
+    print_json({"device": device_id(cfg), "apps": apps, "sessions": rows, "worktree": wt,
+                "store": store_label(cfg), "others": others})
+
+
+def store_label(cfg):
+    """共有先の名前 (git なら remote の URL、クラウドドライブならフォルダ)。"""
+    st = repo_path(cfg)
+    if git_store(cfg):
+        url = run(["git", "config", "--get", "remote.origin.url"], cwd=st, check=False).stdout.strip()
+        return re.sub(r"//[^/@]*@", "//", url) if url.startswith(("http://", "https://")) else (url or str(st))
+    return str(st)
 
 
 # ---------------------------------------------------------------- デスクトップアプリの一覧を、ほかの PC に見せる
@@ -6648,6 +6755,7 @@ def main():
     a.add_argument("--ssh-key", help="共有先への SSH 接続に使う秘密鍵 (このデバイスだけの設定)")
     a.add_argument("--ca-cert", help="自己署名の HTTPS サーバ用の CA 証明書 (このデバイスだけの設定)")
     a.add_argument("--no-auto", action="store_true", help="自動同期をオンにしない")
+    a.add_argument("--join", action="store_true", help="中身の違う共有先 (ほかのデバイスが使っている共有先) に合流する")
     a.set_defaults(fn=cmd_setup)
     sp.add_parser("drives", help="このデバイスのクラウドドライブの同期フォルダを探す").set_defaults(fn=cmd_drives)
     a = sp.add_parser("init", help="ストアを設定")
@@ -6657,6 +6765,7 @@ def main():
     a.add_argument("--device", help="デバイス名 (既定: ホスト名-OS)")
     a.add_argument("--ssh-key", help="共有先への SSH 接続に使う秘密鍵 (このデバイスだけの設定)")
     a.add_argument("--ca-cert", help="自己署名の HTTPS サーバ用の CA 証明書 (このデバイスだけの設定)")
+    a.add_argument("--join", action="store_true", help="中身の違う共有先 (ほかのデバイスが使っている共有先) に合流する")
     a.set_defaults(fn=cmd_init)
     a = sp.add_parser("link", help="作業フォルダを登録")
     a.add_argument("path", nargs="?")

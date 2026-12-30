@@ -22,6 +22,7 @@ let filter = '' // セッションの題名で絞り込む
 const expanded = { share: new Set(), pull: new Set(), section: new Set() } // 開いている作業フォルダ・セクション
 let groupBy = 'folder' // 共有タブのまとめ方: folder (作業フォルダごと) | section (デスクトップアプリのセクションごと)
 let sectionData // choices --sections の結果 / 'loading' / { error }
+let showAuto = false // 要約用などに自動で作られたセッションも並べるか
 let shown = {} // 作業フォルダのキー -> 並べるセッションの数 (「さらに表示」で増える)
 let python = null // 動いた Python の呼び方
 let sessionCwd = null // このセッションのフォルダ
@@ -830,9 +831,27 @@ export function register(on) {
         return
       }
       const q = filter.trim().toLowerCase()
-      const all = list.sessions.filter((x) => keep(x) && (!q || (x.title || '').toLowerCase().includes(q) || x.id.includes(q)))
+      const hit = list.sessions.filter((x) => keep(x) && (!q || (x.title || '').toLowerCase().includes(q) || x.id.includes(q)))
+      // 自動で作られたセッション (ほかのプラグインが要約のために裏で作ったものなど) は、既定では隠す
+      const autoCount = hit.filter((x) => x.auto).length
+      const all = showAuto ? hit : hit.filter((x) => !x.auto)
+      const autoToggle = () =>
+        autoCount
+          ? [
+              Button({
+                key: 'auto-' + key,
+                plain: true,
+                label: INDENT + (showAuto ? '自動で作られたセッション (' + autoCount + ' 件) を隠す' : '自動で作られたセッション ' + autoCount + ' 件を表示 (要約用にほかのプラグインが作ったものなど。共有先には送りません)'),
+                onPress: () => {
+                  showAuto = !showAuto
+                  redraw()
+                },
+              }),
+            ]
+          : []
       if (!all.length) {
         rows.push(Text({ dimColor: true, children: [INDENT + (q ? '当てはまるセッションはありません。' : 'セッションはありません。')] }))
+        rows.push(...autoToggle())
         return
       }
       const limit = shown[key] || PAGE
@@ -850,6 +869,7 @@ export function register(on) {
           }),
         )
       }
+      rows.push(...autoToggle())
     }
 
     // このデバイスにあるセッションの行の横に「デスクトップアプリで開く」を置く
@@ -1362,6 +1382,10 @@ export function register(on) {
         } else {
           const apps = recent.apps || []
           const wt = recent.worktree || []
+          if (recent.others && !recent.others.length) {
+            rows.push(Text({ color: 'warning', children: ['この共有先には、ほかの PC の記録がまだありません: ' + (recent.store || '')] }))
+            rows.push(Text({ dimColor: true, children: ['ほかの PC のセッションが出ないときは、その PC が別の共有先を使っていないか確かめてください (その PC で /session-sync:status を実行すると「共有先:」の行に出ます)。別の共有先を使っていたら、その PC で /session-sync:setup <この共有先> --join を実行すると、ここに合流します。'] }))
+          }
           if (wt.length) {
             rows.push(Text({ bold: true, children: ['ほかの PC の作業中のファイル'] }))
             rows.push(Text({ dimColor: true, children: ['ほかの PC でコミットする前の変更 (git の無いフォルダはファイル) です。「引き継ぐ」で、このデバイスの作業フォルダに同じ変更を重ね、続きから作業できます。このデバイスにもコミット前の変更があるときは引き継がずに知らせます。上書きする手元のファイルは控えてから置きます。'] }))
