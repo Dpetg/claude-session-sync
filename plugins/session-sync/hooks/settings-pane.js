@@ -8,7 +8,7 @@ const LEGACY_PANE = 'session-share-settings'
 const PAGE = 15
 
 // 画面の状態
-let tab = 'items' // items | share | pull | encrypt | devices
+let tab = 'items' // items | share | pull | search | forks | encrypt | devices
 let data = null // choices の結果
 let loading = false
 let busy = false
@@ -31,6 +31,14 @@ let bandConfirm = false // 共有先から消す前の確認を出している�
 let bandMsg = null // 帯に出す結果 { kind: 'ok' | 'error', text }
 let opening = null // デスクトップアプリで開いているセッションの ID
 let recent // ほかの PC で最近使ったセッション (ccshare recent の結果) / 'loading' / { error }
+// 本文の検索: 入力中の言葉、検索した結果 (ccshare search --json) / 'loading' / { error }
+let searchText = ''
+let searchRes = null
+let searchTools = false
+// 分かれたセッション: ccshare compare --json の結果 / 'loading' / { error }。keepAsk は確認待ちの { id }、keepBusy は実行中の ID
+let forks
+let keepAsk = null
+let keepBusy = null
 let wtForce = null // 引き継ぎで「手元の変更を退避して引き継ぐ」を出している行 (作業フォルダのキー + デバイス)
 const appsMore = new Set() // ほかの PC のアプリの一覧で「もっと見る」を押したデバイス
 const APPS_SHOW = 12
@@ -109,6 +117,7 @@ async function load($) {
     sessions = {}
     sectionData = undefined
     recent = undefined
+    forks = undefined
     // 今のセッションの作業フォルダは、はじめから開いておく
     for (const p of data.projects) {
       if (p.root && sessionCwd && (sessionCwd === p.root || sessionCwd.startsWith(p.root + '/') || sessionCwd.startsWith(p.root + '\\'))) expanded.share.add(p.key)
@@ -370,11 +379,75 @@ async function openInDesktop($, x) {
   try {
     const r = await ccshare($, ['open', x.id], undefined, 120000)
     if (r.exitCode !== 0) throw new Error(errorText(r))
-    status = { kind: 'ok', lines: ['デスクトップアプリで開きました: ' + (x.title || x.id.slice(0, 8)), 'アプリに切り替えると、続きから再開できます。左の一覧にも残ります。'] }
+    status = { kind: 'ok', lines: ['デスクトップアプリで開きました: ' + (x.title || x.id.slice(0, 8)), 'アプリに切り替えると、続きから再開できます。左の一覧にも残ります。', ...notes(r)] }
   } catch (err) {
     status = { kind: 'error', lines: String(err.message || err).split('\n') }
   }
   opening = null
+  $.ui.invalidate('ui.render')
+}
+
+// ccshare open の出力のうち、利用者に見せる注意 (ほかのデバイスで開いたまま など)
+function notes(r) {
+  return clean(r.stdout).split('\n').filter((l) => l.startsWith('注意: '))
+}
+
+// ほかのデバイスで開いたままのセッションの印
+function activeNote(x) {
+  return x && x.active ? x.active.device + ' で開いたまま (最後の応答 ' + x.active.ago + ')' : ''
+}
+
+// ---------------------------------------------------------------- 本文の検索
+
+async function runSearch($) {
+  const q = searchText.trim()
+  if (!q) return
+  searchRes = 'loading'
+  $.ui.invalidate('ui.render')
+  try {
+    const args = ['search', '--json', '--limit', '30', ...(searchTools ? ['--tools'] : []), '--', ...q.split(/\s+/)]
+    const r = await ccshare($, args, undefined, 180000)
+    if (r.exitCode !== 0) throw new Error(errorText(r))
+    searchRes = JSON.parse(r.stdout)
+  } catch (err) {
+    searchRes = { error: String(err.message || err) }
+  }
+  $.ui.invalidate('ui.render')
+}
+
+// ---------------------------------------------------------------- 分かれたセッション
+
+async function loadForks($) {
+  forks = 'loading'
+  $.ui.invalidate('ui.render')
+  try {
+    const r = await ccshare($, ['compare', '--json'], undefined, 120000)
+    if (r.exitCode !== 0) throw new Error(errorText(r))
+    forks = JSON.parse(r.stdout)
+  } catch (err) {
+    forks = { error: String(err.message || err) }
+  }
+  $.ui.invalidate('ui.render')
+}
+
+// 残す版を選ぶ: ほかの版は手元のごみ箱に移し、共有先からも外す (ccshare compare --keep)
+async function keepVersion($, id) {
+  if (keepBusy) return
+  keepBusy = id
+  keepAsk = null
+  status = null
+  $.ui.invalidate('ui.render')
+  try {
+    const r = await ccshare($, ['compare', id, '--keep', id], undefined, 300000)
+    if (r.exitCode !== 0) throw new Error(errorText(r))
+    status = { kind: 'ok', lines: ['残すセッションを選びました。', ...clean(r.stdout).split('\n').filter(Boolean)] }
+    keepBusy = null
+    await loadForks($)
+    return
+  } catch (err) {
+    status = { kind: 'error', lines: String(err.message || err).split('\n') }
+  }
+  keepBusy = null
   $.ui.invalidate('ui.render')
 }
 
@@ -410,7 +483,8 @@ function otherRow($, { Box, Text, Button }, dev, x) {
     flexDirection: 'row',
     columnGap: 2,
     children: [
-      Text({ children: [(x.title || '(題名なし)'), Text({ dimColor: true, children: ['  ' + meta.filter(Boolean).join(' · ')] })] }),
+      Text({ children: [(x.title || '(題名なし)'), Text({ dimColor: true, children: ['  ' + meta.filter(Boolean).join(' · ')] }),
+        ...(x.active ? [Text({ color: 'warning', children: ['  ' + activeNote(x) + '。両方で続けると 2 つに分かれます'] })] : [])] }),
       ...(button ? [button] : []),
     ],
   })
@@ -445,7 +519,7 @@ async function pullAndOpen($, x) {
     if (!x.root && x.suggest) args.push('--root', x.suggest)
     const r = await ccshare($, args, undefined, 600000)
     if (r.exitCode !== 0) throw new Error(errorText(r))
-    status = { kind: 'ok', lines: ['取り込んで、デスクトップアプリで開きました: ' + (x.title || x.id.slice(0, 8)), 'アプリに切り替えると、このデバイスのセッションとして続きから再開できます。'] }
+    status = { kind: 'ok', lines: ['取り込んで、デスクトップアプリで開きました: ' + (x.title || x.id.slice(0, 8)), 'アプリに切り替えると、このデバイスのセッションとして続きから再開できます。', ...notes(r)] }
     opening = null
     await load($)
     return
@@ -811,6 +885,7 @@ export function register(on) {
         children: [
           INDENT + mark(cur) + (x.title || '(題名なし)'),
           Text({ dimColor: true, children: ['  ' + [x.last || '—', extra || (x.section ? 'セクション ' + x.section : ''), x.id.slice(0, 8), where2, x.size].filter(Boolean).join(' · ')] }),
+          ...(x.active ? [Text({ color: 'warning', children: ['  ' + activeNote(x)] })] : []),
           ...changedTag(k in pending.sessions),
         ],
       }))
@@ -1049,6 +1124,90 @@ export function register(on) {
       return out
     }
 
+    // 検索タブ: セッションの本文 (依頼と答え) から探す。このデバイスのものは開き、共有先だけのものは取り込んで開く
+    const searchRows = () => {
+      const out = []
+      out.push(Text({ dimColor: true, children: ['このデバイスのセッションと、共有先にある (まだ取り込んでいない) セッションの本文から探します。言葉を空白で区切ると、すべてを含むセッションを探します。'] }))
+      out.push(Input({
+        key: 'search',
+        label: '本文を検索',
+        placeholder: '例: 締め日 billing.py (Enter で検索)',
+        value: searchText,
+        onInput: (value) => { searchText = value; redraw() },
+        onSubmit: (value) => { searchText = value; void runSearch($) },
+      }))
+      out.push(Box({ flexDirection: 'row', columnGap: 2, children: [
+        Button({ key: 'search-run', label: searchRes === 'loading' ? '探しています…' : '検索', variant: 'primary', onPress: () => { void runSearch($) } }),
+        Button({ key: 'search-tools', plain: true, label: mark(searchTools) + 'ツールの入出力 (コマンドやファイルの中身) も探す', onPress: () => { searchTools = !searchTools; redraw() } }),
+      ] }))
+      if (searchRes === 'loading') out.push(Progress({ label: 'セッションの本文を探しています…' }))
+      else if (searchRes && searchRes.error) out.push(Text({ color: 'error', children: ['探せませんでした: ' + searchRes.error] }))
+      else if (searchRes) {
+        const list = searchRes.sessions || []
+        out.push(Text({ bold: true, children: [list.length ? '「' + searchRes.query + '」を含むセッション: ' + searchRes.total + ' 件' + (searchRes.total > list.length ? ' (新しい ' + list.length + ' 件)' : '') : '「' + searchRes.query + '」を含むセッションは見つかりませんでした。'] }))
+        const ROLE = { user: '依頼', assistant: '答え', tool: 'ツール' }
+        for (const x of list) {
+          const where = x.local ? 'このデバイス' : '共有先' + (x.device ? ' (' + x.device + ')' : '')
+          const button = x.local
+            ? Button({ key: 'sopen-' + x.id, plain: true, label: opening === x.id ? '開いています…' : 'デスクトップアプリで開く', onPress: () => { void openInDesktop($, x) } })
+            : x.key
+            ? Button({ key: 'spull-' + x.id, plain: true, label: opening === x.id ? '開いています…' : '取り込んで開く', onPress: () => { void pullAndOpen($, x) } })
+            : null
+          out.push(Box({ flexDirection: 'row', columnGap: 2, children: [
+            Box({ flexDirection: 'column', children: [
+              Text({ children: [(x.title || '(題名なし)'), Text({ dimColor: true, children: ['  ' + [x.last || '—', where, x.key ? shortKey(x.key) : '', x.id.slice(0, 8), x.hits + ' 件'].filter(Boolean).join(' · ')] })] }),
+              ...(x.snippet ? [Text({ dimColor: true, children: [INDENT + (ROLE[x.role] || '') + ': ' + x.snippet] })] : []),
+            ] }),
+            ...(button ? [button] : []),
+          ] }))
+        }
+      }
+      return out
+    }
+
+    // 分かれたセッションタブ: 両方の PC で続けて 2 つに分かれたセッションを比べ、残すほうを選ぶ
+    const forkRows = () => {
+      const out = []
+      out.push(Text({ dimColor: true, children: ['同じセッションを 2 つの PC で続けると、取り込むときに相手側の版を別のセッションとして置きます。どこから違うかを見て、残すほうを選べます (ほかの版は手元のごみ箱 ~/.ccshare/trash に移し、共有先からも外します)。'] }))
+      if (forks === undefined) void loadForks($)
+      if (forks === undefined || forks === 'loading') {
+        out.push(Progress({ label: '分かれたセッションを探しています…' }))
+        return out
+      }
+      if (forks.error) {
+        out.push(Text({ color: 'error', children: ['読み込めませんでした: ' + forks.error] }))
+        return out
+      }
+      if (!forks.groups.length) out.push(Text({ children: ['分かれたセッションはありません。'] }))
+      for (const g of forks.groups) {
+        out.push(Text({ bold: true, children: [(g.title || '(題名なし)') + ' — ' + g.sessions.length + ' つの版'] }))
+        const lc = g.last_common
+        out.push(Text({ dimColor: true, children: [lc ? '最初から ' + g.common + ' 件は同じです。分かれる直前: ' + lc.at + ' ' + (lc.role === 'user' ? '依頼' : '答え') + '「' + lc.text.slice(0, 60) + '」' : '共通のメッセージはありません。'] }))
+        for (const s of g.sessions) {
+          const meta = [s.last || '—', '分かれてから ' + s.after + ' 件', s.origin, s.pushed_by ? '最後に送ったデバイス ' + s.pushed_by : '', s.id.slice(0, 8)]
+          const asking = keepAsk && keepAsk.id === s.id
+          out.push(Box({ flexDirection: 'row', columnGap: 2, children: [
+            Box({ flexDirection: 'column', children: [
+              Text({ children: [INDENT + (s.prompts[0] ? '依頼「' + s.prompts[0].slice(0, 50) + '」' : '(分かれてからの依頼なし)'), Text({ dimColor: true, children: ['  ' + meta.filter(Boolean).join(' · ')] })] }),
+              ...s.prompts.slice(1).map((p) => Text({ dimColor: true, children: [INDENT + INDENT + '依頼: ' + p.slice(0, 70)] })),
+              ...(s.last_text ? [Text({ dimColor: true, children: [INDENT + INDENT + '最後の答え: ' + s.last_text.slice(0, 70)] })] : []),
+              ...(s.active ? [Text({ color: 'warning', children: [INDENT + INDENT + activeNote(s)] })] : []),
+              ...(s.open_here ? [Text({ color: 'warning', children: [INDENT + INDENT + 'このデバイスで開いているかもしれません'] })] : []),
+            ] }),
+            asking
+              ? Box({ flexDirection: 'row', columnGap: 1, children: [
+                  Button({ key: 'keep-yes-' + s.id, label: 'これだけ残す', variant: 'primary', onPress: () => { void keepVersion($, s.id) } }),
+                  Button({ key: 'keep-no-' + s.id, label: 'やめる', onPress: () => { keepAsk = null; redraw() } }),
+                ] })
+              : Button({ key: 'keep-' + s.id, plain: true, label: keepBusy === s.id ? '整理しています…' : 'これを残す…', onPress: () => { keepAsk = { id: s.id }; redraw() } }),
+          ] }))
+          if (asking) out.push(Text({ color: 'warning', children: [INDENT + 'ほかの ' + (g.sessions.length - 1) + ' つの版を手元のごみ箱に移し、共有先からも外します (ごみ箱から戻せます)。'] }))
+        }
+      }
+      out.push(Button({ key: 'forks-reload', plain: true, label: '探し直す', onPress: () => { void loadForks($) } }))
+      return out
+    }
+
     const rows = []
     if (term && !e.props.isFocused) {
       rows.push(Text({ dimColor: true, children: ['Ctrl+X → Tab でこの画面を操作 (入力欄の上の帯に移ったら、もう一度 Ctrl+X → Tab)。Tab で移動、Enter で切り替え、Esc で入力欄に戻る'] }))
@@ -1060,6 +1219,10 @@ export function register(on) {
     if (data && loading && !busy) rows.push(Progress({ label: '読み込み直しています…' }))
     if (tab === 'encrypt') {
       rows.push(...encRows())
+    } else if (tab === 'search') {
+      rows.push(...searchRows())
+    } else if (tab === 'forks') {
+      rows.push(...forkRows())
     } else if (tab === 'devices') {
       rows.push(...devRows())
     } else if (!data) {
@@ -1300,6 +1463,7 @@ export function register(on) {
             children: [
               INDENT + mark(yes) + (x.title || '(題名なし)'),
               Text({ dimColor: true, children: ['  ' + [x.last || '—', x.section ? 'セクション ' + x.section : '', x.id.slice(0, 8), x.size, note].filter(Boolean).join(' · ')] }),
+              ...(x.active ? [Text({ color: 'warning', children: ['  ' + activeNote(x)] })] : []),
               ...changedTag(picked),
             ],
           }))
@@ -1319,7 +1483,7 @@ export function register(on) {
         Box({
           flexDirection: 'row',
           columnGap: 3,
-          children: [tabButton('items', '共有する項目', '1'), tabButton('share', '共有する作業フォルダ・セッション', '2'), tabButton('pull', '取り込み', '3'), tabButton('encrypt', '暗号化', '4'), tabButton('devices', 'デバイス・設定の復元', '5')],
+          children: [tabButton('items', '共有する項目', '1'), tabButton('share', '共有する作業フォルダ・セッション', '2'), tabButton('pull', '取り込み', '3'), tabButton('search', '検索', '6'), tabButton('forks', '分かれたセッション', '7'), tabButton('encrypt', '暗号化', '4'), tabButton('devices', 'デバイス・設定の復元', '5')],
         }),
         Box({ flexDirection: 'column', children: rows }),
         ...(busy

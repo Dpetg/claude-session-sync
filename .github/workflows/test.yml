@@ -42,6 +42,7 @@ jobs:
       - run: bash tests/apps.sh
       - run: bash tests/devices.sh
       - run: bash tests/worktree.sh
+      - run: bash tests/concurrent.sh
       - run: python -m pip install cryptography
       - run: bash tests/encrypt.sh
       - run: bash tests/update.sh

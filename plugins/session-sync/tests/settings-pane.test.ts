@@ -65,6 +65,25 @@ const SECTIONS = {
   ],
 }
 
+// 本文の検索 (search --json の答え)
+const SEARCH = {
+  query: '締め日', total: 2, sessions: [
+    { id: 's2-aaaaaaaa', key: 'example.com/me/demo', cwd: '/w/demo', title: '請求データの取り込み', last: '2026-12-02 10:00', local: true, device: null, hits: 3, role: 'user', snippet: '締め日を月末に変える' },
+    { id: 'r1-ffffffff', key: 'example.com/me/remote', cwd: null, title: 'Windows で始めた会話 1', last: '2026-12-05 10:00', local: false, device: 'win-pc', hits: 1, role: 'assistant', snippet: '締め日は billing.py にあります', root: null, suggest: '/Users/me/Git/remote' },
+  ],
+}
+
+// 分かれたセッション (compare --json の答え)
+const FORKS = {
+  total: 1, groups: [{
+    title: '請求データの取り込み', common: 12, last_common: { role: 'user', at: '2026-12-01 11:00', text: '締め日を直して' },
+    sessions: [
+      { id: 's2-aaaaaaaa', key: 'example.com/me/demo', title: '請求データの取り込み', last: '2026-12-02 10:00', messages: 14, after: 2, prompts: ['20 日にしたい'], last_text: '', shared: true, pushed_by: 'devA', origin: 'このデバイスで続けた版', active: null, open_here: false },
+      { id: 'f1-hhhhhhhh', key: 'example.com/me/demo', title: '請求データの取り込み', last: '2026-12-02 09:00', messages: 13, after: 1, prompts: [], last_text: '25 日にしました', shared: false, pushed_by: null, origin: 's2-aaaaa の別の版 (共有先から取り込んだもの)', active: { device: 'win-pc', ago: '3 分前' }, open_here: false },
+    ],
+  }],
+}
+
 const PANE = {
   plugin: 'session-sync',
   component: 'Pane',
@@ -145,13 +164,19 @@ function stubs(
       { id: 'a1-ffffffff', key: 'example.com/me/remote', title: 'アプリの題名 A', last: '2026-12-07 09:00', section: '仕事', stored: true, local: true, behind: true, stale: false, root: '/Users/me/Git/remote', suggest: null, requested: false },
       { id: 'a2-gggggggg', key: 'example.com/me/remote', title: 'まだ共有していない題名', last: '2026-12-07 08:00', stored: false, local: false, behind: false, stale: false, root: '/Users/me/Git/remote', suggest: null, requested: false },
     ] }], sessions: [
-      { key: 'example.com/me/remote', id: 'r2-eeeeeeee', title: 'Windows で始めた会話 2', last: '2026-12-06 10:00', device: 'win-pc', local: false, behind: false, root: null, suggest: '/Users/me/Git/remote' },
+      { key: 'example.com/me/remote', id: 'r2-eeeeeeee', title: 'Windows で始めた会話 2', last: '2026-12-06 10:00', device: 'win-pc', local: false, behind: false, root: null, suggest: '/Users/me/Git/remote', active: { device: 'win-pc', ago: '5 分前' } },
     ], worktree: [
       { key: 'example.com/me/remote', root: '/Users/me/Git/remote', device: 'win-pc', time: '2026-12-07T09:30:00Z', summary: '変更 2 ファイル・新しいファイル 1 件', branch: 'feature' },
     ] }), stderr: '' } }
     if (args[0] === 'worktree') return { value: args.includes('--force')
       ? { exitCode: 0, stdout: JSON.stringify({ key: 'example.com/me/remote', lines: ['win-pc の作業中のファイルを引き継ぎました (変更 2 ファイル・新しいファイル 1 件)。', '手元の変更は退避しました'] }), stderr: '' }
       : { exitCode: 1, stdout: '', stderr: 'ccshare: このデバイスにもコミット前の変更があるので、引き継ぎませんでした。\n手元の変更を退避 (git stash) してから引き継ぐには --force を付けてください。' } }
+    if (args[0] === 'search') return { value: { exitCode: 0, stdout: JSON.stringify(SEARCH), stderr: '' } }
+    if (args[0] === 'compare') {
+      if (args.includes('--keep')) return { value: { exitCode: 0, stdout: 'f1-hhhhhhhh を手元のごみ箱に移しました: /h/.ccshare/trash/x/f1.jsonl\n残したセッション: s2-aaaaaaaa\n', stderr: '' } }
+      return { value: { exitCode: 0, stdout: JSON.stringify(FORKS), stderr: '' } }
+    }
+    if (args[0] === 'open' && args.includes('--pull')) return { value: { exitCode: 0, stdout: 'デスクトップアプリで開きます\n注意: 「Windows で始めた会話 2」は、win-pc で開いたままです\n', stderr: '' } }
     if (args[0] === 'open') return { value: args[1] === 's1-bbbbbbbb' ? { exitCode: 1, stdout: '', stderr: 'ccshare: デスクトップアプリで開けませんでした (終了コード 1)。\nそのセッションが、ほかのターミナルで動いていない' } : { exitCode: 0, stdout: 'デスクトップアプリで開きます\n', stderr: '' } }
     if (args[0] === 'apply') return hold ? hold.then(() => ({ value: applyResult })) : { value: applyResult }
     if (args.includes('--sections')) return { value: { exitCode: 0, stdout: JSON.stringify(SECTIONS), stderr: '' } }
@@ -871,4 +896,74 @@ test('取り込みの前の設定に、このデバイスだけ、またはほ�
   await tick()
   // 戻したあとは一覧を読み直すので、戻す操作そのものの呼び出しを探す
   expect(calls.find((c) => c.argv.includes('mcp-20261227-100000-000000'))!.argv.slice(-2)).toEqual(['restore', 'mcp-20261227-100000-000000'])
+})
+
+test('ほかの PC で開いたままのセッションには印を出し、開いたときも注意を出す', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-sync-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-pull' })
+  await tick()
+  await ui.press({ key: 'tab-pull' })
+  expect(await ui.find({ type: 'Text', text: /win-pc で開いたまま \(最後の応答 5 分前\)。両方で続けると 2 つに分かれます/ })).toBeDefined()
+  await ui.press({ key: 'pullopen-r2-eeeeeeee' })
+  await tick()
+  await ui.press({ key: 'tab-pull' })
+  expect(await ui.find({ type: 'Text', text: /注意: 「Windows で始めた会話 2」は、win-pc で開いたままです/ })).toBeDefined()
+})
+
+test('本文を検索して、このデバイスのものは開き、共有先だけのものは取り込んで開く', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-sync-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-search' })
+  await ui.input({ key: 'search', text: '締め日', kind: 'change' })
+  await ui.press({ key: 'search-tools' })
+  await ui.press({ key: 'search-run' })
+  await tick()
+  const s = calls.find((c) => c.argv.includes('search'))
+  expect(s!.argv.slice(-7)).toEqual(['search', '--json', '--limit', '30', '--tools', '--', '締め日'])
+  await ui.press({ key: 'tab-search' })
+  expect(await ui.find({ type: 'Text', text: /「締め日」を含むセッション: 2 件/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /依頼: 締め日を月末に変える/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /共有先 \(win-pc\) · remote/ })).toBeDefined()
+  await ui.press({ key: 'sopen-s2-aaaaaaaa' })
+  await tick()
+  expect(calls.some((c) => c.argv.slice(-2).join(' ') === 'open s2-aaaaaaaa')).toBe(true)
+  await ui.press({ key: 'spull-r1-ffffffff' })
+  await tick()
+  const open = calls.find((c) => c.argv.includes('--pull'))
+  expect(open!.argv.slice(-8)).toEqual(['open', 'r1-ffffffff', '--pull', '--project', 'example.com/me/remote', '--take-files', '--root', '/Users/me/Git/remote'])
+})
+
+test('分かれたセッションを比べて、確かめてから残すほうを選ぶ', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-sync-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-forks' })
+  await tick()
+  await ui.press({ key: 'tab-forks' })
+  expect(await ui.find({ type: 'Text', text: /請求データの取り込み — 2 つの版/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /最初から 12 件は同じです。分かれる直前: 2026-12-01 11:00 依頼「締め日を直して」/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /依頼「20 日にしたい」/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /最後の答え: 25 日にしました/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /win-pc で開いたまま/ })).toBeDefined()
+  await ui.press({ key: 'keep-s2-aaaaaaaa' })
+  expect(calls.some((c) => c.argv.includes('--keep'))).toBe(false)
+  expect(await ui.find({ type: 'Text', text: /ほかの 1 つの版を手元のごみ箱に移し、共有先からも外します/ })).toBeDefined()
+  await ui.press({ key: 'keep-yes-s2-aaaaaaaa' })
+  await tick()
+  const k = calls.find((c) => c.argv.includes('--keep'))
+  expect(k!.argv.slice(-4)).toEqual(['compare', 's2-aaaaaaaa', '--keep', 's2-aaaaaaaa'])
+  await ui.press({ key: 'tab-forks' })
+  expect(await ui.find({ type: 'Text', text: /残すセッションを選びました。/ })).toBeDefined()
 })
