@@ -939,7 +939,7 @@ test('本文を検索して、このデバイスのものは開き、共有先�
   await ui.press({ key: 'spull-r1-ffffffff' })
   await tick()
   const open = calls.find((c) => c.argv.includes('--pull'))
-  expect(open!.argv.slice(-7)).toEqual(['open', 'r1-ffffffff', '--pull', '--project', 'example.com/me/remote', '--root', '/Users/me/Git/remote'])
+  expect(open!.argv.slice(-8)).toEqual(['open', 'r1-ffffffff', '--pull', '--project', 'example.com/me/remote', '--take-files', '--root', '/Users/me/Git/remote'])
 })
 
 test('分かれたセッションを比べて、確かめてから残すほうを選ぶ', async ($, on) => {
