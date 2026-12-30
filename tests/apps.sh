@@ -21,9 +21,11 @@ mk app "$PA"; mk other "$PO"; mkdir -p "$PN"
 DA="$T/A/home/.claude/projects/$(enc "$PA")"; DO="$T/A/home/.claude/projects/$(enc "$PO")"; mkdir -p "$DA" "$DO"
 line "$PA" w1 "共有しているもの" 2026-12-01T10:00:00Z > "$DA/w1.jsonl"
 line "$PO" w2 "まだ共有していないもの" 2026-12-02T10:00:00Z > "$DO/w2.jsonl"
+DN="$T/A/home/.claude/projects/$(enc "$PN")"; mkdir -p "$DN"; line "$PN" w3 "git の外のもの" 2026-12-03T10:00:00Z > "$DN/w3.jsonl"
+echo memo > "$PN/memo.txt"
 rec u1 w1 "$PA" "アプリの題名 1" 1764583200000          # 2025-12-01 10:00 UTC
 rec u2 w2 "$PO" "アプリの題名 2" 1764669600000          # 2025-12-02 10:00 UTC (新しい)
-rec u3 w3 "$PN" "git の外" 1764756000000                # ほかのデバイスで同じ作業フォルダにならないので出さない
+rec u3 w3 "$PN" "git の外" 1764756000000                # git の無いフォルダは、ホームからの相対位置 (folder/scratch) で出す
 rec u4 w4 "$PA" "アーカイブ済み" 1764756000000 true
 dev A python3 "$S" init --remote "$T/remote.git" --device winpc >/dev/null
 (cd "$PA" && dev A python3 "$S" push) > "$T/p0.txt" 2>&1 || { cat "$T/p0.txt"; fail push; }
@@ -32,8 +34,9 @@ git clone -q "$T/remote.git" "$T/check"
 python3 - "$T/check/desktop/winpc.json" <<'PY' || fail "A のアプリの一覧が共有先に無い"
 import json, sys
 v = json.load(open(sys.argv[1]))
-assert [x["title"] for x in v["sessions"]] == ["アプリの題名 2", "アプリの題名 1"], v
-assert v["sessions"][0]["key"] == "example.com/me/other" and v["sessions"][0]["last"] == "2025-12-02 10:00", v
+assert [x["title"] for x in v["sessions"]] == ["git の外", "アプリの題名 2", "アプリの題名 1"], v
+assert v["sessions"][0]["key"] == "folder/scratch", v
+assert v["sessions"][1]["key"] == "example.com/me/other" and v["sessions"][1]["last"] == "2025-12-02 10:00", v
 PY
 test ! -e "$T/check/projects/example.com_me_other" || fail "共有していない作業フォルダの中身を送った"
 
@@ -46,18 +49,25 @@ v = json.load(open(sys.argv[1]))
 a = v["apps"]
 assert [x["device"] for x in a] == ["winpc"], a
 s = a[0]["sessions"]
-assert [(x["id"], x["title"], x["stored"], x["requested"]) for x in s] == [("w2", "アプリの題名 2", False, False), ("w1", "アプリの題名 1", True, False)], s
+assert [(x["id"], x["title"], x["stored"], x["requested"]) for x in s] == [("w3", "git の外", False, False), ("w2", "アプリの題名 2", False, False), ("w1", "アプリの題名 1", True, False)], s
+assert s[0]["key"] == "folder/scratch" and s[0]["suggest"].endswith("/B/home/scratch"), s[0]
 assert all(r["id"] != "w1" for r in v["sessions"]), "アプリの一覧にあるものが、下の一覧にも出ている"
 PY
 # まだ共有していないものの共有を頼む: A が次に同期するときに送る
 dev B python3 "$S" request w2 --project example.com/me/other --device winpc | grep -F "共有を頼みました" >/dev/null || fail "request"
-dev B python3 "$S" recent --no-fetch | python3 -c "import json,sys;s=json.load(sys.stdin)['apps'][0]['sessions'];assert s[0]['requested'],s" || fail "頼んだ印"
+dev B python3 "$S" recent --no-fetch | python3 -c "import json,sys;s=json.load(sys.stdin)['apps'][0]['sessions'];assert s[1]['requested'],s" || fail "頼んだ印"
 (cd "$PA" && dev A python3 "$S" push) > "$T/a.txt"
 grep -F "頼まれたセッションを 1 件共有しました" "$T/a.txt" >/dev/null || { cat "$T/a.txt"; fail "A が頼まれた共有を送らない"; }
-dev B python3 "$S" recent | python3 -c "import json,sys;s=json.load(sys.stdin)['apps'][0]['sessions'];assert s[0]['stored'] and not s[0]['requested'],s" || fail "頼んだあと共有先に無い"
+dev B python3 "$S" recent | python3 -c "import json,sys;s=json.load(sys.stdin)['apps'][0]['sessions'];assert s[1]['stored'] and not s[1]['requested'],s" || fail "頼んだあと共有先に無い"
 # A のそのほかのセッションは、共有していないまま
 git -C "$T/check" pull -q
 ls "$T/check/projects/example.com_me_other/sessions/" | grep -v '^w2' && fail "頼んでいないものまで送った"
+# git の無いフォルダのセッションも頼める: A は folder/scratch として共有して送る
+dev B python3 "$S" request w3 --project folder/scratch --device winpc >/dev/null || fail "request (git の外)"
+(cd "$PA" && dev A python3 "$S" push) > "$T/a2.txt"
+grep -F "頼まれたセッションを 1 件共有しました" "$T/a2.txt" >/dev/null || { cat "$T/a2.txt"; fail "git の外のセッションを頼んでも送らない"; }
+git -C "$T/check" pull -q
+test -f "$T/check/projects/folder_scratch/sessions/w3.jsonl" || fail "git の外のセッションが共有先に無い"
 # 取り込んで開く
 cat > "$T/claude" <<'SH'
 #!/usr/bin/env bash

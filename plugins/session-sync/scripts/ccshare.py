@@ -63,7 +63,8 @@ OPTIONAL_ITEMS = ["rules"]
 #   file-history: 編集前のスナップショット (~/.claude/file-history/<セッションID>/)。別デバイスでもチェックポイントを戻せる
 #   mcp:          ~/.claude.json の MCP サーバ設定 (user / local スコープ)。環境変数・ヘッダの値などの秘密は送らない
 #   plugins:      入れているプラグイン (user スコープ) とマーケットプレイス。ほかのデバイスにも同じものを入れる
-LINKED_ITEMS = {"plans": True, "file-history": False, "mcp": False, "plugins": False}
+#   worktree:     作業フォルダのコミット前の変更 (git の無いフォルダはファイルそのもの)。受け取りは worktree take
+LINKED_ITEMS = {"plans": True, "file-history": False, "mcp": False, "plugins": False, "worktree": False}
 # 認証情報や端末固有のデータなので共有しない
 NEVER_ITEMS = [".credentials.json", "settings.local.json", "projects", "sessions", "session-env",
                "shell-snapshots", "statsig", "todos", "ide", "file-history", "backups", "plugins"]
@@ -1241,25 +1242,114 @@ def safe_key(key):
 
 
 def find_project(cfg, path=None):
+    """path を含むリンク済みの作業フォルダ。入れ子になっているときは一番内側のもの。"""
     path = Path(path or os.getcwd()).resolve()
+    best = (None, None)
     for key, root in cfg.get("projects", {}).items():
-        if under(path, root):
-            return key, root
+        if under(path, root) and (not best[1] or len(str(root)) > len(str(best[1]))):
+            best = (key, root)
+    return best
+
+
+def git_top(path):
+    try:
+        return run(["git", "rev-parse", "--show-toplevel"], cwd=str(path), check=False).stdout.strip() or None
+    except OSError:
+        return None
+
+
+# ---------------------------------------------------------------- git の無いフォルダ
+# git の無いフォルダは、ホームからの相対パスで「folder/Documents/notes」のようなキーにする。ほかのデバイスでも
+# 同じ場所 (ホームからの相対位置) にあれば、名前を付けなくても同じ作業フォルダとして自動でつながる。
+# ホームそのものや、その上のフォルダは広すぎるので作業フォルダにしない。
+
+FOLDER_PREFIX = "folder/"
+
+
+def too_broad(path):
+    """ホーム・ホームより上・ドライブの一番上のように、作業フォルダとして扱うには広すぎるフォルダか。"""
+    p = Path(path).resolve()
+    home = home_dir().resolve()
+    return p == Path(p.anchor) or same_path(p, home) or under(home, p) or len(p.parts) <= 1
+
+
+def is_folder_key(key):
+    return isinstance(key, str) and key.startswith(FOLDER_PREFIX)
+
+
+def folder_parts(path):
+    """ホームからの相対パスの部品。ホームの外なら最後の名前だけ。"""
+    p = Path(path).resolve()
+    home = home_dir().resolve()
+    if under(p, home) and not same_path(p, home):
+        return list(p.relative_to(home).parts)
+    return [p.name]
+
+
+def stored_folder_projects(cfg):
+    """共有先にある git の無い作業フォルダ: [(キー, [各デバイスでのホームからの相対パスの部品 (小文字)])]"""
+    out = []
+    pdir = store_path(cfg) / "projects"
+    for d in sorted(pdir.iterdir()) if pdir.is_dir() else ():
+        info = load_json(d / "project.json", None)
+        key = info.get("key") if isinstance(info, dict) else None
+        # 以前の版で `link --key 名前` で登録したもの (キーに / が無い) も、同じ場所ならつなぐ
+        if not key or not (is_folder_key(key) or "/" not in key):
+            continue
+        rels = [[x.lower() for x in home_relative(v["path"], v.get("home"))]
+                for v in (info.get("devices") or {}).values() if isinstance(v, dict) and v.get("path")]
+        if is_folder_key(key):
+            rels.append([x.lower() for x in key[len(FOLDER_PREFIX):].split("/") if x])
+        out.append((key, rels))
+    return out
+
+
+def folder_match(cfg, path):
+    """path か、その上のフォルダ (ホームの手前まで) と同じ場所にある、共有先の git の無い作業フォルダ: (キー, フォルダ)"""
+    stored = stored_folder_projects(cfg)
+    if not stored:
+        return None, None
+    p = Path(path).resolve()
+    for c in [p] + list(p.parents):
+        if too_broad(c):
+            break
+        parts = [x.lower() for x in folder_parts(c)]
+        for key, rels in stored:
+            if parts in rels:
+                return key, str(c)
     return None, None
 
 
-def default_project_key(path=None):
-    """未リンクのディレクトリを登録するときに使うキー (git remote、無ければフォルダ名)。git の外なら None。"""
+def folder_key(cfg, path):
+    key, _root = folder_match(cfg, path) if cfg else (None, None)
+    return key or FOLDER_PREFIX + "/".join(folder_parts(path))
+
+
+def project_identity(cfg, path=None):
+    """まだリンクしていないフォルダを作業フォルダとして登録するときの (キー, フォルダ)。
+    git の中なら git の一番上と remote (無ければフォルダ名)、git でなければ共有先の同じ場所のもの
+    (無ければ folder/<ホームからの相対パス>)。ホームのように広すぎるなら (None, None)。"""
     path = Path(path or os.getcwd()).resolve()
-    top = run(["git", "rev-parse", "--show-toplevel"], cwd=path, check=False).stdout.strip()
-    if not top:
-        return None
-    return git_remote_key(top) or Path(top).resolve().name
+    top = git_top(path)
+    if top:
+        top = str(Path(top).resolve())
+        return git_remote_key(top) or Path(top).name, top
+    if not path.is_dir() or too_broad(path):
+        return None, None
+    key, root = folder_match(cfg, path) if cfg else (None, None)
+    if key:
+        return key, root
+    return FOLDER_PREFIX + "/".join(folder_parts(path)), str(path)
+
+
+def default_project_key(path=None, cfg=None):
+    """未リンクのディレクトリを登録するときに使うキー。広すぎるフォルダなら None。"""
+    return project_identity(cfg, path)[0]
 
 
 def link_project(cfg, path, key=None, quiet=False):
     path = str(Path(path).resolve())
-    key = key or git_remote_key(path) or Path(path).name
+    key = key or git_remote_key(path) or (folder_key(cfg, path) if not git_top(path) else Path(path).name)
     cfg.setdefault("projects", {})[key] = path
     save_config(cfg)
     pj = store_path(cfg) / "projects" / safe_key(key) / "project.json"
@@ -1278,8 +1368,13 @@ def auto_link(cfg, path=None):
     if key:
         return (None, None) if project_excluded(cfg, key) else (key, root)
     path = Path(path or os.getcwd()).resolve()
-    top = run(["git", "rev-parse", "--show-toplevel"], cwd=path, check=False).stdout.strip()
+    top = git_top(path)
     if not top:
+        # git の無いフォルダ: ほかのデバイスで同じ場所 (ホームからの相対位置) のフォルダを共有していればつなぐ
+        fk, froot = folder_match(cfg, path)
+        if fk and not project_excluded(cfg, fk) and not find_project(cfg, froot)[0]:
+            link_project(cfg, froot, fk)
+            return fk, str(Path(froot).resolve())
         return None, None
     rk = git_remote_key(top)
     if rk and not project_excluded(cfg, rk) and (store_path(cfg) / "projects" / safe_key(rk)).is_dir():
@@ -1296,20 +1391,19 @@ def target_projects(cfg, args):
             print("同期から除外している作業フォルダ: {}".format(", ".join(skipped)))
         return [(k, r) for k, r in cfg.get("projects", {}).items() if k not in excluded]
     here, _r = find_project(cfg, getattr(args, "project", None))
-    here = here or default_project_key(getattr(args, "project", None))
+    here = here or default_project_key(getattr(args, "project", None), cfg)
     if here in excluded:
         print("この作業フォルダ ({}) は同期から除外しています (戻すには include project)。".format(here))
         return []
     key, root = auto_link(cfg, getattr(args, "project", None))
     if not key and args.cmd == "push":
         # 初めて push する作業フォルダは自動で登録する
-        path = Path(getattr(args, "project", None) or os.getcwd()).resolve()
-        top = run(["git", "rev-parse", "--show-toplevel"], cwd=path, check=False).stdout.strip()
-        if not top:
-            print("git リポジトリの外なので、セッションは送らず設定だけを扱います (git 以外のフォルダは `link --key` で登録)。")
+        key, root = project_identity(cfg, getattr(args, "project", None))
+        if not key:
+            print("ホームフォルダ (またはそれより上) なので、セッションは送らず設定だけを扱います。"
+                  "作業用のフォルダを作って、そこで Claude Code を開いてください。")
             return []
-        root = str(Path(top).resolve())
-        key = link_project(cfg, root)
+        key = link_project(cfg, root, key)
     if not key and args.cmd == "pull":
         print("このディレクトリはリンクされていないので、設定だけを取り込みました。")
         return []
@@ -1347,6 +1441,28 @@ def file_digest(p):
     return hashlib.sha256(data).hexdigest()
 
 
+MANIFEST_MAX = int(os.environ.get("CCSHARE_MANIFEST_MAX") or 20000)
+
+
+def walk_files(root, pats, limit=MANIFEST_MAX):
+    """git の無いフォルダのファイル (root からの相対パス、/ 区切り)。除外するフォルダの中には入らない。
+    多すぎるときは limit 件で打ち切る。"""
+    root = Path(root)
+    out = []
+    for d, dirs, names in os.walk(str(root)):
+        rd = os.path.relpath(d, str(root)).replace("\\", "/")
+        rd = "" if rd == "." else rd + "/"
+        dirs[:] = sorted(x for x in dirs if x != ".git" and not ignored(rd + x + "/", pats)
+                         and not os.path.islink(os.path.join(d, x)))
+        for n in sorted(names):
+            rel = rd + n
+            if not ignored(rel, pats):
+                out.append(rel)
+                if len(out) >= limit:
+                    return out
+    return out
+
+
 def build_manifest(root):
     root = Path(root)
     pats = load_ignores(root)
@@ -1359,7 +1475,7 @@ def build_manifest(root):
             "dirty": bool(run(["git", "status", "--porcelain"], cwd=root, check=False).stdout.strip()),
         }
     else:
-        rels = [str(p.relative_to(root)).replace("\\", "/") for p in root.rglob("*") if p.is_file()]
+        rels = walk_files(root, pats) if not too_broad(root) else []
         git = None
     files = {}
     for rel in sorted(rels):
@@ -1402,6 +1518,428 @@ def report_verify(key, root, st, limit=20):
             print("    {} ({}件): {}{}".format(label, len(items), ", ".join(items[:limit]),
                                             " ..." if len(items) > limit else ""))
     return False
+
+
+# ---------------------------------------------------------------- 作業中のファイルの引き継ぎ
+# 作業フォルダのコミット前の変更を、ほかのデバイスで続きから作業できるように共有先に置く。
+#   git の作業フォルダ: HEAD からの変更 (git diff --binary HEAD)・追跡していない新しいファイル・
+#                       まだ push していないコミット (git bundle)。受け取る側は同じコミットの上に変更を重ねる。
+#   git の無いフォルダ: フォルダのファイルそのもの (受け取る側では、違うファイルを控えてから上書きする。消しはしない)。
+# 置き場所: projects/<key>/worktree/<デバイス>/{info.json, changes.patch, commits.bundle, files/<相対パス>}
+# .ccshareignore・既定の除外 (.env など) に当たるファイルと、秘密情報を含むファイルは送らない (secrets warn のときだけ送る)。
+# 送る: items add worktree なら push のたび (答えるごとの自動送信も含む)、または worktree send。
+# 受け取る: worktree take (設定画面の「取り込み」タブの「引き継ぐ」)。手元を勝手に書き換えないよう、自動では受け取らない。
+
+WT_FILE_LIMIT = int(os.environ.get("CCSHARE_WT_FILE_LIMIT") or 10 * 1024 * 1024)
+WT_TOTAL_LIMIT = int(os.environ.get("CCSHARE_WT_TOTAL_LIMIT") or 50 * 1024 * 1024)
+WT_MAX_FILES = int(os.environ.get("CCSHARE_WT_MAX_FILES") or 2000)
+
+
+def run_bytes(cmd, cwd=None, inp=None):
+    """出力をバイト列のまま受け取る (Shift_JIS などのファイルの差分を壊さないため)。"""
+    return subprocess.run(cmd, cwd=cwd, input=inp, capture_output=True, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+
+
+def git_text(root, *a):
+    r = run(["git", "-c", "core.quotepath=false"] + list(a), cwd=str(root), check=False)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def git_z(root, *a):
+    r = run_bytes(["git", "-c", "core.quotepath=false"] + list(a), cwd=str(root))
+    return [x.decode("utf-8", "surrogateescape") for x in r.stdout.split(b"\0") if x] if r.returncode == 0 else []
+
+
+def worktree_root_dir(cfg, key):
+    return project_store(cfg, key) / "worktree"
+
+
+def worktree_dir(cfg, key, dev=None):
+    return worktree_root_dir(cfg, key) / safe_key(dev or device_id(cfg))
+
+
+def has_secret(data):
+    """送ってよいか確かめる: 秘密情報の種類の要約 (無ければ空)。バイナリは調べない。"""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    filt = SecretFilter("warn")
+    filt(text)
+    return filt.summary() if filt.found else ""
+
+
+def rel_path(base, rel):
+    """共有先のファイル名 (/ 区切り) を base の下のパスにする。外に出る名前は None。"""
+    return Path(base).joinpath(*rel.split("/")) if safe_rel(rel) else None
+
+
+def is_git_root(root):
+    top = git_top(root)
+    return bool(top) and same_path(top, root)
+
+
+def collect_worktree(cfg, root):
+    """作業フォルダの、ほかのデバイスに渡す作業中の状態を集める (共有先にはまだ書かない)。
+    戻り値: {"info": {...}, "patch": bytes, "bundle": bytes or None, "files": {相対パス: bytes}}。渡すものが無ければ None。"""
+    root = Path(root)
+    pats = load_ignores(root)
+    mode = secret_mode(cfg)
+    skipped, warned = [], []
+    files, total = {}, 0
+
+    def take_file(rel):
+        nonlocal total
+        p = root / rel
+        if not safe_rel(rel) or ignored(rel, pats) or not p.is_file() or p.is_symlink():
+            return
+        size = p.stat().st_size
+        if size > WT_FILE_LIMIT or total + size > WT_TOTAL_LIMIT or len(files) >= WT_MAX_FILES:
+            skipped.append(rel + " (大きすぎるため)")
+            return
+        data = p.read_bytes()
+        found = has_secret(data)
+        if found:
+            if mode != "warn":
+                skipped.append("{} ({})".format(rel, found))
+                return
+            warned.append("{} ({})".format(rel, found))
+        files[rel] = data
+        total += size
+
+    info = {"device": device_id(cfg), "os": os_name(), "time": now(), "root": str(root)}
+    patch, bundle = b"", None
+    if is_git_root(root):
+        head = git_text(root, "rev-parse", "--verify", "-q", "HEAD")
+        info.update(git=True, base=head, branch=git_text(root, "rev-parse", "--abbrev-ref", "HEAD"))
+        changed = []
+        if head:
+            for rel in sorted(set(git_z(root, "diff", "--name-only", "-z", "HEAD"))):
+                p = root / rel
+                if ignored(rel, pats):
+                    continue
+                if p.is_file():
+                    size = p.stat().st_size
+                    if size > WT_FILE_LIMIT:
+                        skipped.append(rel + " (大きすぎるため)")
+                        continue
+                    found = has_secret(p.read_bytes())
+                    if found:
+                        if mode != "warn":
+                            skipped.append("{} ({})".format(rel, found))
+                            continue
+                        warned.append("{} ({})".format(rel, found))
+                changed.append(rel)
+            if len(changed) > WT_MAX_FILES:
+                raise RuntimeError("変更したファイルが多すぎるため ({} 件)、作業中のファイルは送りませんでした。".format(len(changed)))
+            parts = []
+            for rel in changed:
+                r = run_bytes(["git", "diff", "--binary", "--no-color", "--no-ext-diff", "HEAD", "--", ":(literal)" + rel], cwd=str(root))
+                if r.returncode == 0:
+                    parts.append(r.stdout)
+            patch = b"".join(parts)
+            if len(patch) > WT_TOTAL_LIMIT:
+                raise RuntimeError("変更が大きすぎるため ({})、作業中のファイルは送りませんでした。".format(human(len(patch))))
+            total += len(patch)
+            # まだ push していないコミット (ほかのデバイスには無いので、一緒に渡す)
+            remotes = git_text(root, "remote")
+            ahead = git_text(root, "rev-list", "--count", "HEAD", "--not", "--remotes") if remotes else None
+            if ahead and ahead != "0":
+                info["commits"] = int(ahead)
+                with tempfile.TemporaryDirectory() as td:
+                    bf = Path(td) / "commits.bundle"
+                    r = run_bytes(["git", "bundle", "create", "-q", str(bf), "HEAD", "--not", "--remotes"], cwd=str(root))
+                    if r.returncode == 0 and bf.is_file():
+                        if total + bf.stat().st_size > WT_TOTAL_LIMIT:
+                            skipped.append("まだ push していないコミット {} 件 (大きすぎるため。git push してください)".format(ahead))
+                        else:
+                            bundle = bf.read_bytes()
+                            total += len(bundle)
+        info["changed"] = changed
+        untracked = git_z(root, "ls-files", "-z", "-o", "--exclude-standard") if head else \
+            git_z(root, "ls-files", "-z", "-co", "--exclude-standard")
+        for rel in sorted(untracked):
+            take_file(rel)
+    else:
+        if too_broad(root):
+            return None
+        info.update(git=False, base=None, branch=None, changed=[])
+        rels = walk_files(root, pats, limit=WT_MAX_FILES + 1)
+        if len(rels) > WT_MAX_FILES:
+            raise RuntimeError("ファイルが多すぎるため ({} 件を超える)、作業中のファイルは送りませんでした。"
+                               ".ccshareignore で外すファイルを書いてください。".format(WT_MAX_FILES))
+        for rel in rels:
+            take_file(rel)
+    info["files"] = sorted(files)
+    info["skipped"] = skipped
+    info["warned"] = warned
+    if not patch and not bundle and not files and not skipped:
+        return None
+    h = hashlib.sha256()
+    h.update(patch)
+    h.update(b"\0bundle\0" + (git_text(root, "rev-parse", "HEAD").encode() if bundle else b""))
+    for rel in sorted(files):
+        h.update(b"\0" + rel.encode("utf-8", "surrogateescape") + b"\0" + hashlib.sha256(files[rel]).digest())
+    info["digest"] = h.hexdigest()[:20]
+    info["size"] = total
+    return {"info": info, "patch": patch, "bundle": bundle, "files": files}
+
+
+def save_worktree(cfg, key, snap):
+    """集めた作業中の状態を共有先の worktree/<このデバイス>/ に書く。snap が None なら消す。変わったか (bool) を返す。"""
+    d = worktree_dir(cfg, key)
+    old = load_json(d / "info.json", None)
+    if snap is None:
+        if d.exists():
+            shutil.rmtree(d)
+            return True
+        return False
+    if isinstance(old, dict) and old.get("digest") == snap["info"]["digest"]:
+        return False
+    keep = {"info.json"}
+    if snap["patch"]:
+        write_bytes(d / "changes.patch", snap["patch"])
+        keep.add("changes.patch")
+    if snap["bundle"]:
+        write_bytes(d / "commits.bundle", snap["bundle"])
+        keep.add("commits.bundle")
+    for rel, data in snap["files"].items():
+        dst = rel_path(d / "files", rel)
+        if not dst.is_file() or dst.read_bytes() != data:
+            write_bytes(dst, data)
+        keep.add("files/" + rel)
+    for f in sorted(d.rglob("*"), reverse=True):
+        rel = str(f.relative_to(d)).replace("\\", "/")
+        if f.is_file() and rel not in keep:
+            f.unlink()
+        elif f.is_dir() and not any(f.iterdir()):
+            f.rmdir()
+    save_json(d / "info.json", snap["info"])
+    return True
+
+
+def push_worktree(cfg, key, root):
+    """このデバイスの作業中の状態を送る。表示用の行を返す。"""
+    try:
+        snap = collect_worktree(cfg, root)
+    except RuntimeError as e:
+        return ["  作業中のファイル: " + str(e)]
+    changed = save_worktree(cfg, key, snap)
+    if not snap:
+        return ["  作業中のファイル: コミット前の変更はありません。"] if changed else []
+    i = snap["info"]
+    lines = []
+    if changed:
+        lines.append("  作業中のファイル: {} を送りました。".format(worktree_summary(i)))
+    for rel in i["skipped"][:20]:
+        lines.append("    送らなかったファイル: " + rel)
+    for rel in i["warned"][:20]:
+        lines.append("    秘密情報: {} をそのまま送りました。".format(rel))
+    return lines
+
+
+def worktree_summary(i):
+    bits = []
+    if i.get("changed"):
+        bits.append("変更 {} ファイル".format(len(i["changed"])))
+    if i.get("files"):
+        bits.append(("新しいファイル {} 件" if i.get("git") else "ファイル {} 件").format(len(i["files"])))
+    if i.get("commits"):
+        bits.append("まだ push していないコミット {} 件".format(i["commits"]))
+    return "・".join(bits) or "変更なし"
+
+
+def worktree_snapshots(cfg, key, others=True):
+    """共有先にある作業中の状態: {デバイス: info}。others なら、このデバイスのものは除く。"""
+    out = {}
+    d = worktree_root_dir(cfg, key)
+    me = safe_key(device_id(cfg))
+    for sub in sorted(d.iterdir()) if d.is_dir() else ():
+        i = load_json(sub / "info.json", None)
+        if not isinstance(i, dict) or (others and sub.name == me):
+            continue
+        out[str(i.get("device") or sub.name)] = dict(i, _dir=str(sub))
+    return out
+
+
+def worktree_pending(cfg, state, key):
+    """まだ引き継いでいない、ほかのデバイスの作業中の状態: [info] (新しい順)"""
+    taken = state.get("worktree_taken", {}).get(key, {})
+    rows = [i for dev, i in worktree_snapshots(cfg, key).items() if taken.get(dev) != i.get("digest")]
+    return sorted(rows, key=lambda i: i.get("time", ""), reverse=True)
+
+
+def worktree_notice(cfg, state, key):
+    rows = worktree_pending(cfg, state, key)
+    if not rows:
+        return None
+    i = rows[0]
+    return ("{} に作業中のファイルがあります ({}, {})。続きから作業するには /session-sync:worktree take "
+            "(または設定画面の「取り込み」の「引き継ぐ」)。".format(i.get("device"), worktree_summary(i), i.get("time", "")))
+
+
+def backup_file(p, root, stamp):
+    """上書きする前の手元のファイルを ~/.ccshare/backup-worktree/<時刻>/ に控える。"""
+    dst = ccshare_dir() / "backup-worktree" / stamp / str(Path(p).relative_to(root))
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(str(p), str(dst))
+
+
+def take_worktree(cfg, state, key, root, dev=None, force=False):
+    """ほかのデバイスの作業中の状態を、このデバイスの作業フォルダに重ねる。表示用の行を返す。"""
+    snaps = worktree_snapshots(cfg, key)
+    if dev:
+        match = [d for d in snaps if d == dev or safe_key(d) == safe_key(dev)]
+        if not match:
+            raise RuntimeError("{} の作業中のファイルは共有先にありません (ある: {})。".format(dev, ", ".join(snaps) or "なし"))
+        dev = match[0]
+    elif snaps:
+        dev = max(snaps, key=lambda d: snaps[d].get("time", ""))
+    else:
+        raise RuntimeError("ほかのデバイスの作業中のファイルは共有先にありません。元のデバイスで /session-sync:worktree send を実行してください。")
+    i = snaps[dev]
+    d = Path(i["_dir"])
+    root = Path(root)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    lines = []
+    backups = []
+    git = is_git_root(root)
+    if i.get("git") and not git:
+        raise RuntimeError("{} は git の作業フォルダではありません。先に git clone してから引き継いでください。".format(root))
+    if git and i.get("git"):
+        # 1. 手元の状態を確かめる (勝手に消さない)
+        mine = collect_worktree(cfg, root)
+        if mine and mine["info"]["digest"] == i.get("digest"):
+            state.setdefault("worktree_taken", {}).setdefault(key, {})[dev] = i.get("digest")
+            return ["すでに {} と同じ作業中の状態です。".format(dev)]
+        dirty = bool(git_text(root, "status", "--porcelain"))
+        if dirty and not force:
+            raise RuntimeError("このデバイスにもコミット前の変更があるので、引き継ぎませんでした。\n"
+                               "手元の変更を退避 (git stash) してから引き継ぐには --force を付けてください。"
+                               "退避したものは git stash pop で戻せます。")
+        # 2. コミットをそろえる: まだ push していないコミットは bundle から、それ以外は git fetch で
+        base = i.get("base")
+        if (d / "commits.bundle").is_file():
+            r = run(["git", "fetch", "-q", str(d / "commits.bundle"), "HEAD"], cwd=str(root), check=False)
+            if r.returncode != 0:
+                lines.append("まだ push していないコミットを読み込めませんでした: " + r.stderr.strip())
+        has = lambda c: run(["git", "cat-file", "-e", c + "^{commit}"], cwd=str(root), check=False).returncode == 0
+        if base and not has(base):
+            run(["git", "fetch", "-q", "--all"], cwd=str(root), check=False)
+        if base and not has(base):
+            raise RuntimeError("{} が作業していたコミット {} がこのデバイスにありません。{} で git push してから、もう一度試してください。"
+                               .format(dev, base[:10], dev))
+        if dirty:
+            run(["git", "stash", "push", "-u", "-q", "-m", "session-sync: worktree take の前の退避 " + stamp], cwd=str(root))
+            lines.append("手元の変更は退避しました (git stash list で確認、git stash pop で戻せます)。")
+        # 3. ブランチとコミットを合わせる (手元に変更が無いので、切り替えても何も失わない)
+        branch = i.get("branch")
+        cur = git_text(root, "rev-parse", "--abbrev-ref", "HEAD")
+        if branch and branch != "HEAD" and cur != branch:
+            if run(["git", "switch", "-q", branch], cwd=str(root), check=False).returncode != 0:
+                run(["git", "switch", "-q", "-c", branch, base], cwd=str(root))
+            lines.append("ブランチを {} に切り替えました ({} と同じ)。".format(branch, dev))
+        head = git_text(root, "rev-parse", "HEAD")
+        if base and head != base:
+            if run(["git", "merge-base", "--is-ancestor", head, base], cwd=str(root), check=False).returncode == 0:
+                if branch == "HEAD":
+                    run(["git", "checkout", "-q", base], cwd=str(root))
+                else:
+                    run(["git", "merge", "-q", "--ff-only", base], cwd=str(root))
+                lines.append("{} と同じコミット {} まで進めました。".format(dev, base[:10]))
+            else:
+                lines.append("注意: このデバイスは {} と違うコミット ({}) にいるので、{} の変更をその上に重ねます。".format(
+                    dev, (head or "-")[:10], dev))
+        # 4. 変更を重ねる
+        patch = d / "changes.patch"
+        if patch.is_file() and patch.stat().st_size:
+            r = run(["git", "apply", "--binary", "--whitespace=nowarn", str(patch)], cwd=str(root), check=False)
+            if r.returncode != 0:
+                r = run(["git", "apply", "--3way", "--binary", "--whitespace=nowarn", str(patch)], cwd=str(root), check=False)
+                if r.returncode != 0:
+                    lines.append("一部の変更が手元の内容とぶつかりました。<<<<<<< の印のあるファイルを直してください:\n" +
+                                 (r.stderr.strip() or r.stdout.strip()))
+                else:
+                    lines.append("手元の内容と合わせて変更を重ねました (3-way)。")
+            run(["git", "reset", "-q"], cwd=str(root), check=False)  # 重ねた変更はコミット前の状態に (ステージしない)
+    elif i.get("git") is False and git:
+        lines.append("注意: {} では git の無いフォルダでした。ファイルを上書きして重ねます。".format(dev))
+    # 5. 新しいファイル (git の無いフォルダは全ファイル)。違う内容の手元のファイルは控えてから上書きする
+    n = 0
+    for rel in i.get("files", []):
+        src, dst = rel_path(d / "files", rel), rel_path(root, rel)
+        if not src or not src.is_file():
+            continue
+        data = src.read_bytes()
+        if dst.is_file():
+            if dst.read_bytes() == data:
+                continue
+            backup_file(dst, root, stamp)
+            backups.append(rel)
+        write_bytes(dst, data)
+        n += 1
+    state.setdefault("worktree_taken", {}).setdefault(key, {})[dev] = i.get("digest")
+    lines.insert(0, "{} の作業中のファイルを引き継ぎました ({}, {} 時点)。".format(dev, worktree_summary(i), i.get("time", "")))
+    if n:
+        lines.append("ファイルを {} 件置きました。".format(n))
+    if backups:
+        lines.append("上書きした手元のファイル {} 件は {} に控えました。".format(len(backups), ccshare_dir() / "backup-worktree" / stamp))
+    for rel in i.get("skipped", [])[:20]:
+        lines.append("  {} が送らなかったファイル: {}".format(dev, rel))
+    lines.append("{} にも同じ変更が残っています。{} で続けるときは、先にこのデバイスで送ってから {} で引き継いでください。".format(dev, dev, dev))
+    return lines
+
+
+def cmd_worktree(args):
+    """作業中のファイル (コミット前の変更) を、ほかのデバイスに渡す / 受け取る。"""
+    cfg = load_config()
+    store_fetch(cfg)
+    state = load_state()
+    key, root = resolve_project(cfg, args.project) if args.project else (None, None)
+    if not key:
+        key, root = auto_link(cfg)
+        if not key:
+            key, root = resolve_project(cfg, None)
+    if args.action in ("send", "take") and not root:
+        raise RuntimeError("作業フォルダ {} はこのデバイスにリンクしていません。先に取り込んでください。".format(key))
+    out = {"key": key, "root": root}
+    if args.action == "send":
+        if key not in cfg.get("projects", {}):
+            link_project(cfg, root, key, quiet=True)
+        lines = push_worktree(cfg, key, root) or ["  作業中のファイル: 前に送ったときから変わっていません。"]
+        lines = [l.strip() for l in lines]
+        store_commit(cfg, "ccshare: worktree from {}".format(device_id(cfg)))
+    elif args.action == "take":
+        lines = take_worktree(cfg, state, key, root, args.device, args.force)
+        save_state(state)
+    elif args.action == "clear":
+        lines = ["このデバイスの作業中のファイルを共有先から消しました。" if save_worktree(cfg, key, None)
+                 else "このデバイスの作業中のファイルは共有先にありません。"]
+        store_commit(cfg, "ccshare: worktree clear from {}".format(device_id(cfg)))
+    else:
+        snaps = worktree_snapshots(cfg, key, others=False)
+        taken = state.get("worktree_taken", {}).get(key, {})
+        me = device_id(cfg)
+        lines = ["[{}] {}".format(key, root or "(このデバイスにはリンクしていません)"),
+                 "自動で送る: {}".format("オン (push のたび)" if linked_items(cfg).get("worktree") else
+                                       "オフ (送るときは /session-sync:worktree send、いつも送るには items add worktree)")]
+        if not snaps:
+            lines.append("共有先に作業中のファイルはありません。")
+        rows = []
+        for dev, i in sorted(snaps.items(), key=lambda kv: kv[1].get("time", ""), reverse=True):
+            mine = safe_key(dev) == safe_key(me)
+            lines.append("- {}{}: {} ({}, ブランチ {}, コミット {}){}".format(
+                dev, " (このデバイス)" if mine else "", worktree_summary(i), i.get("time", ""),
+                i.get("branch") or "-", (i.get("base") or "-")[:10],
+                "" if mine else " 引き継ぎ済み" if taken.get(dev) == i.get("digest") else " まだ引き継いでいません"))
+            rows.append(dict({k: v for k, v in i.items() if not k.startswith("_")},
+                             mine=mine, taken=taken.get(dev) == i.get("digest")))
+        out["snapshots"] = rows
+    out["lines"] = lines
+    if args.json:
+        print_json(out)
+    else:
+        print("\n".join(lines))
 
 
 # ---------------------------------------------------------------- セッション
@@ -1971,8 +2509,11 @@ def push_project(cfg, state, key, root):
     save_json(project_store(cfg, key) / "manifest.json", m)
     lines.append("[{}] セッション {} 件・メモリ {} 件{}を送信、ファイル {} 件のマニフェストを記録".format(
         key, n, mn, "".join("・" + e for e in extra), len(m["files"])))
-    if m.get("git") and m["git"].get("dirty"):
-        lines.append("  注意: 未コミットの変更があります。ファイルは Git で別途共有してください。")
+    if items["worktree"]:
+        lines += push_worktree(cfg, key, root)
+    elif m.get("git") and m["git"].get("dirty"):
+        lines.append("  注意: 未コミットの変更があります。ほかのデバイスに渡すには /session-sync:worktree send "
+                     "(いつも渡すには items add worktree)。")
     for sid in conflicts:
         lines.append("  競合: {} は別のデバイスでも更新されています。先に pull してください。".format(sid))
     for rel in mconf:
@@ -2024,6 +2565,9 @@ def pull_project(cfg, state, key, root, skip=()):
             lines += mcp_lines(*pull_mcp(cfg, state, key, root), label="この作業フォルダ")
         except RuntimeError as e:
             lines.append("  " + str(e))
+    note = worktree_notice(cfg, state, key)
+    if note:
+        lines.append("  作業中のファイル: " + note)
     return lines, total
 
 
@@ -2852,7 +3396,8 @@ def cmd_status(args):
 
 ITEM_DESC = {"plans": "プランモードのプラン", "file-history": "編集前のスナップショット (チェックポイントの復元)",
              "mcp": "MCP サーバの設定 (秘密の値は送らない)",
-             "plugins": "入れているプラグインとマーケットプレイス (ほかの PC にも同じものを入れる)"}
+             "plugins": "入れているプラグインとマーケットプレイス (ほかの PC にも同じものを入れる)",
+             "worktree": "作業中のファイル (コミット前の変更・git の無いフォルダのファイル)"}
 
 
 def set_item(cfg, opts, name, on):
@@ -2929,11 +3474,10 @@ def resolve_project(cfg, target):
     key, root = find_project(cfg, path)
     if key:
         return key, root
-    key = default_project_key(path)
+    key, root = project_identity(cfg, path)
     if not key:
-        sys.exit("ccshare: git リポジトリの外です。作業フォルダのパスかキーを指定してください。")
-    top = run(["git", "rev-parse", "--show-toplevel"], cwd=path or os.getcwd(), check=False).stdout.strip()
-    return key, str(Path(top).resolve())
+        sys.exit("ccshare: ホームフォルダ (またはそれより上) は作業フォルダにできません。作業フォルダのパスかキーを指定してください。")
+    return key, root
 
 
 def resolve_session(cfg, key, root, target):
@@ -3160,11 +3704,11 @@ def local_projects(cfg):
             continue
         key, root = find_project(cfg, cwd)
         if not key:
-            top = run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, check=False).stdout.strip()
-            root = str(Path(top or cwd).resolve())
-            if root not in seen:
-                seen[root] = (git_remote_key(root) if top else None) or Path(root).name
-            key = seen[root]
+            if cwd not in seen:
+                seen[cwd] = project_identity(cfg, cwd)
+            key, root = seen[cwd]
+            if not key:
+                continue  # ホームなど、作業フォルダにできないフォルダ
         e = out.setdefault(key, {"key": key, "root": root, "count": 0})
         e["count"] += len(files)
     return out
@@ -3587,9 +4131,7 @@ def cmd_shared(args):
     key, root = find_project(cfg, path)
     linked = bool(root)
     if not key and Path(path).is_dir():
-        key = default_project_key(path)
-        if key:  # 帯から共有を始めるときにリンクするフォルダ (git の一番上)
-            root = run(["git", "rev-parse", "--show-toplevel"], cwd=path, check=False).stdout.strip() or None
+        key, root = project_identity(cfg, path)  # 帯から共有を始めるときにリンクするフォルダ (git の一番上など)
     out = {"setup": True, "key": key, "linked": linked, "root": root, "auto": bool(cfg.get("auto"))}
     if not key:
         out.update(mode="none", on=False, stored=False)
@@ -3732,6 +4274,19 @@ def cmd_open(args):
         store_fetch(cfg)
         for m in pull_one(cfg, args.project, target, args.root):
             print(m)
+        if args.take_files:
+            root = cfg.get("projects", {}).get(args.project)
+            src = last_pushers(cfg, args.project).get(target, (None, None))[0]
+            snaps = worktree_snapshots(cfg, args.project)
+            dev = next((d for d in snaps if safe_key(d) == src), None) if src else None
+            if root and dev:
+                state = load_state()
+                try:
+                    for m in take_worktree(cfg, state, args.project, root, dev):
+                        print(m)
+                except RuntimeError as e:
+                    print("作業中のファイルは引き継ぎませんでした: {}".format(e))
+                save_state(state)
     if not target:
         # 省略時はこの作業フォルダで最後に更新したセッション
         key, root = find_project(cfg, os.getcwd()) if cfg else (None, None)
@@ -4622,7 +5177,15 @@ def cmd_recent(args):
     apps = desktop_lists(cfg, args.apps_limit)
     in_apps = {(x["key"], x["id"]) for a in apps for x in a["sessions"]}
     rows = [r for r in recent_sessions(cfg, args.limit + len(in_apps)) if (r["key"], r["id"]) not in in_apps][: args.limit]
-    print_json({"device": device_id(cfg), "apps": apps, "sessions": rows})
+    state = load_state()
+    wt = []
+    for key, root in sorted(cfg.get("projects", {}).items()):
+        if project_excluded(cfg, key):
+            continue
+        for i in worktree_pending(cfg, state, key):
+            wt.append({"key": key, "root": root, "device": i.get("device"), "time": i.get("time"),
+                       "summary": worktree_summary(i), "branch": i.get("branch")})
+    print_json({"device": device_id(cfg), "apps": apps, "sessions": rows, "worktree": wt})
 
 
 # ---------------------------------------------------------------- デスクトップアプリの一覧を、ほかの PC に見せる
@@ -4671,9 +5234,10 @@ def desktop_key(cfg, cwd, cache):
     if cwd not in cache:
         key, _root = find_project(cfg, cwd)
         if not key and Path(cwd).is_dir():
-            # git の remote が無いフォルダは、ほかのデバイスで同じ作業フォルダにならないので出さない
-            top = run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, check=False).stdout.strip()
-            key = git_remote_key(top) if top else None
+            top = git_top(cwd)
+            # remote の無い git は、ほかのデバイスで同じ作業フォルダにならないので出さない。
+            # git の無いフォルダは、ホームからの相対位置で同じ作業フォルダになる (folder/...)
+            key = git_remote_key(top) if top else project_identity(cfg, cwd)[0]
         cache[cwd] = key
     return cache[cwd]
 
@@ -4792,7 +5356,7 @@ def honor_requests(cfg):
         r = mine.get(sid)
         if not r or desktop_key(cfg, r["cwd"], cache) != key or project_excluded(cfg, key) or sid in excluded_sessions(cfg, key):
             continue  # このデバイスのアプリに無い (ほかのデバイスのもの)、または共有しないことにしたもの
-        root = cfg.get("projects", {}).get(key) or run(["git", "rev-parse", "--show-toplevel"], cwd=r["cwd"], check=False).stdout.strip()
+        root = cfg.get("projects", {}).get(key) or (project_identity(cfg, r["cwd"])[1] if Path(r["cwd"]).is_dir() else None)
         if not root:
             continue
         body["sessions"].append({"key": key, "id": sid, "share": True})
@@ -4900,6 +5464,9 @@ def cmd_hook(args):
             print("\n".join(lines))
             if n:
                 out.write("session-sync: 他のデバイスのセッション・メモリを {} 件取り込みました (/session-sync:list で一覧)。\n".format(n))
+            note = worktree_notice(cfg, state, key)
+            if note:
+                out.write("session-sync: " + note + "\n")
         else:
             with store_lock(wait=50) as got:
                 if not got:
@@ -5095,8 +5662,17 @@ def main():
     a.add_argument("--pull", action="store_true", help="共有先から取り込んでから開く (--project も指定する)")
     a.add_argument("--project", help="--pull のときの作業フォルダのキー")
     a.add_argument("--root", help="--pull で、まだ取り込み先が無いときのフォルダ (既定: 候補のフォルダ)")
+    a.add_argument("--take-files", action="store_true",
+                   help="--pull で、そのセッションを送ったデバイスの作業中のファイルも引き継ぐ (手元に変更が無いときだけ)")
     a.add_argument("--timeout", type=int, default=90, help=argparse.SUPPRESS)
     a.set_defaults(fn=cmd_open)
+    a = sp.add_parser("worktree", help="作業中のファイル (コミット前の変更) をほかのデバイスに渡す / 受け取る")
+    a.add_argument("action", nargs="?", choices=["status", "send", "take", "clear"], default="status")
+    a.add_argument("--project", help="作業フォルダのパスかキー (既定: 今のフォルダ)")
+    a.add_argument("--from", dest="device", help="受け取る元のデバイス (既定: いちばん新しいもの)")
+    a.add_argument("--force", action="store_true", help="手元のコミット前の変更を git stash で退避してから受け取る")
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(fn=cmd_worktree)
     a = sp.add_parser("update", help="プラグインの新しい版を確かめる / 更新する (claude plugin update)")
     a.add_argument("--check", action="store_true", help="確かめるだけ (12 時間以内に確かめていれば、その結果を使う)")
     a.add_argument("--force", action="store_true", help="前の結果を使わずに確かめ直す")

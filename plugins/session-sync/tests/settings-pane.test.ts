@@ -128,7 +128,12 @@ function stubs(
       { id: 'a2-gggggggg', key: 'example.com/me/remote', title: 'まだ共有していない題名', last: '2026-12-07 08:00', stored: false, local: false, behind: false, stale: false, root: '/Users/me/Git/remote', suggest: null, requested: false },
     ] }], sessions: [
       { key: 'example.com/me/remote', id: 'r2-eeeeeeee', title: 'Windows で始めた会話 2', last: '2026-12-06 10:00', device: 'win-pc', local: false, behind: false, root: null, suggest: '/Users/me/Git/remote' },
+    ], worktree: [
+      { key: 'example.com/me/remote', root: '/Users/me/Git/remote', device: 'win-pc', time: '2026-12-07T09:30:00Z', summary: '変更 2 ファイル・新しいファイル 1 件', branch: 'feature' },
     ] }), stderr: '' } }
+    if (args[0] === 'worktree') return { value: args.includes('--force')
+      ? { exitCode: 0, stdout: JSON.stringify({ key: 'example.com/me/remote', lines: ['win-pc の作業中のファイルを引き継ぎました (変更 2 ファイル・新しいファイル 1 件)。', '手元の変更は退避しました'] }), stderr: '' }
+      : { exitCode: 1, stdout: '', stderr: 'ccshare: このデバイスにもコミット前の変更があるので、引き継ぎませんでした。\n手元の変更を退避 (git stash) してから引き継ぐには --force を付けてください。' } }
     if (args[0] === 'open') return { value: args[1] === 's1-bbbbbbbb' ? { exitCode: 1, stdout: '', stderr: 'ccshare: デスクトップアプリで開けませんでした (終了コード 1)。\nそのセッションが、ほかのターミナルで動いていない' } : { exitCode: 0, stdout: 'デスクトップアプリで開きます\n', stderr: '' } }
     if (args[0] === 'apply') return hold ? hold.then(() => ({ value: applyResult })) : { value: applyResult }
     if (args.includes('--sections')) return { value: { exitCode: 0, stdout: JSON.stringify(SECTIONS), stderr: '' } }
@@ -747,7 +752,7 @@ test('ほかの PC で最近使ったセッションを、取り込んで開く'
   await ui.press({ key: 'pullopen-r2-eeeeeeee' })
   await tick()
   const open = calls.find((c) => c.argv.includes('--pull'))
-  expect(open!.argv.slice(-7)).toEqual(['open', 'r2-eeeeeeee', '--pull', '--project', 'example.com/me/remote', '--root', '/Users/me/Git/remote'])
+  expect(open!.argv.slice(-8)).toEqual(['open', 'r2-eeeeeeee', '--pull', '--project', 'example.com/me/remote', '--take-files', '--root', '/Users/me/Git/remote'])
   await ui.press({ key: 'tab-pull' })
   expect(await ui.find({ type: 'Text', text: /取り込んで、デスクトップアプリで開きました: Windows で始めた会話 2/ })).toBeDefined()
 })
@@ -775,5 +780,31 @@ test('ほかの PC のアプリの一覧を同じ並びで出し、未共有の�
   await ui.press({ key: 'pullopen-a1-ffffffff' })
   await tick()
   const open = calls.find((c) => c.argv.includes('--pull'))
-  expect(open!.argv.slice(-5)).toEqual(['open', 'a1-ffffffff', '--pull', '--project', 'example.com/me/remote'])
+  expect(open!.argv.slice(-6)).toEqual(['open', 'a1-ffffffff', '--pull', '--project', 'example.com/me/remote', '--take-files'])
+})
+
+test('ほかの PC の作業中のファイルを引き継ぐ (手元に変更があれば退避してから)', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-sync-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-pull' })
+  await tick()
+  await ui.press({ key: 'tab-pull' })
+  expect(await ui.find({ type: 'Text', text: /ほかの PC の作業中のファイル/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /win-pc · ブランチ feature · remote/ })).toBeDefined()
+  await ui.press({ key: 'wt-example.com/me/remote|win-pc' })
+  await tick()
+  const first = calls.find((c) => c.argv.includes('worktree'))
+  expect(first!.argv.slice(-7)).toEqual(['worktree', 'take', '--project', 'example.com/me/remote', '--from', 'win-pc', '--json'])
+  await ui.press({ key: 'tab-pull' })
+  expect(await ui.find({ type: 'Text', text: /このデバイスにもコミット前の変更がある/ })).toBeDefined()
+  await ui.press({ key: 'wtf-example.com/me/remote|win-pc' })
+  await tick()
+  const forced = calls.filter((c) => c.argv.includes('worktree'))[1]
+  expect(forced!.argv[forced!.argv.length - 1]).toBe('--force')
+  await ui.press({ key: 'tab-pull' })
+  expect(await ui.find({ type: 'Text', text: /win-pc の作業中のファイルを引き継ぎました/ })).toBeDefined()
 })
