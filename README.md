@@ -103,6 +103,8 @@ When a new version is out, the band above the prompt shows `新しい版 vX.Y.Z 
 - It only updates when you press the button or run `/session-sync:update`. It runs Claude Code's own commands, `claude plugin marketplace update claude-session-sync` and `claude plugin update session-sync@claude-session-sync`.
 - It looks for the `claude` command on PATH, then falls back to the running Claude Code (including the one inside the Desktop app). If neither is found, the pane shows how to update by hand: run the two commands above in a terminal (PowerShell on Windows), then type `/reload-plugins` or restart the app. You can install the `claude` command from [Claude Code setup](https://code.claude.com/docs/en/setup).
 
+- What changed in each version: [CHANGELOG.md](CHANGELOG.md). Each version also has a [release](https://github.com/Dpetg/claude-session-sync/releases) from v0.27.0 on.
+
 ### Renamed from session-share
 
 Since v0.18.0 this plugin is called **session-sync** instead of **session-share** (the repository is `Dpetg/claude-session-sync`; GitHub redirects the old URL). Devices that already have session-share switch over with a normal update:
@@ -323,12 +325,15 @@ Claude Code stores each conversation in `~/.claude/projects/<encoded working dir
 
 When pushing, session-sync replaces absolute paths inside conversations (the project root and your home directory) with `{{CCSHARE_PROJECT}}` and `{{CCSHARE_HOME}}`. When pulling, it puts that device's paths back and writes the conversation into the right folder. Projects are matched across devices by their git `origin` URL; folders without git are matched by their place under your home folder (for git without a remote, or a folder in a different place, give them a shared name with `link --key`).
 
+Claude Code cuts that folder name at 200 characters and adds a short hash when the working directory's path is long; session-sync uses the same name. On Windows, session-sync reads and writes paths longer than 260 characters even when Windows' long path setting is off, and runs git with `core.longpaths`. Other tools you use on those folders may still need [long paths turned on](https://learn.microsoft.com/windows/win32/fileio/maximum-file-path-limitation).
+
 Sync state is tracked per session as a hash of the last synced version. If only one side changed, it is overwritten; if both changed, the other side's version is pulled in as a separate session.
 
 ## Tests
 
 ```
-python3 tests/test_paths.py   # path conversion for Windows / macOS / Linux
+python3 tests/test_paths.py   # path conversion for Windows / macOS / Linux, and folder names for long paths
+python3 tests/test_changelog.py  # the changelog has the plugin's version
 bash tests/e2e.sh             # push / pull / conflicts / auto sync between two simulated devices
 bash tests/self_hosted.sh     # a self-hosted HTTPS git server with a self-signed certificate, and moving servers
 bash tests/features.sh        # secret masking, memory sharing, prune and squash
@@ -342,6 +347,7 @@ bash tests/concurrent.sh      # concurrent-use warning, full-text search, compar
 bash tests/update.sh          # checking for and installing a new plugin version (claude plugin update)
 bash tests/rename.sh          # switching over from the old name session-share
 bash tests/devices.sh          # restoring settings, device list, unregister, rename
+bash tests/longpath.sh        # working directories whose folder name passes 200 characters
 bash tests/encrypt.sh          # encryption, key transfer, concurrent pushes, mixing with old versions (needs pip install cryptography)
 (cd plugins/session-sync && claude plugin test)   # the settings pane (a mod): toggling and saving
 (cd plugins/session-share && claude plugin test)  # the transitional pane

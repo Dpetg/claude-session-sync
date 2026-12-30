@@ -28,6 +28,33 @@ assert lin.to_store("/home/shota/work/demo-old/x") == "{{CCSHARE_HOME}}/work/dem
 obj = win.walk({"cwd": "{{CCSHARE_PROJECT}}/sub"}, win.to_local)
 assert obj["cwd"] == r"C:\Users\shota\src\demo\sub", obj
 assert encode_project_dir(r"C:\Users\shota\src\demo") == "C--Users-shota-src-demo"
+
+# Claude Code (claude 2.1.358) と同じフォルダ名: 200 文字を超えると切ってハッシュを付ける。
+# 期待値は Claude Code のコードと、実物の claude を長いフォルダで動かしてできたフォルダ名から取った
+for cwd, want in [
+    ('C:\\Users\\shota\\src\\demo', 'C--Users-shota-src-demo'),
+    ('/home/u/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '-home-u-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+    ('/home/u/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '-home-u-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-eyl4qu'),
+    ('C:\\Users\\skfcs\\OneDrive\\ドキュメント\\プロジェクト\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ\\長い名前のフォルダ', 'C--Users-skfcs-OneDrive----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------z0ov2'),
+    ('/Users/me/😀/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', '-Users-me----xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-glv9ij'),
+    ('/tmp/cc/long/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij/プロジェクト', '-tmp-cc-long-abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefg-eptt3o'),
+]:
+    got = encode_project_dir(cwd)
+    assert got == want, (cwd, got, want)
+assert len(encode_project_dir('/x/' + 'a' * 300)) <= 214
+# Windows: 260 文字を超えるパスも、拡張パスにして読み書きできる
+if os.name == 'nt':
+    assert str(ccshare.long_path(r'C:\a\b')) == '\\\\?\\C:\\a\\b', ccshare.long_path(r'C:\a\b')
+    assert str(ccshare.long_path(r'\\srv\share\x')) == '\\\\?\\UNC\\srv\\share\\x'
+    assert str(ccshare.long_path(ccshare.long_path(r'C:\a'))) == '\\\\?\\C:\\a'
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        deep = ccshare.long_path(os.path.join(td, *(['d' * 60] * 5), 'session.jsonl'))
+        assert len(str(deep)) > 300
+        write_text(deep, 'line\n')
+        assert ccshare.read_text(deep) == 'line\n'
+else:
+    assert str(ccshare.long_path('/a/b')) == '/a/b'
+
 # macOS の /var -> /private/var のように、同じプロジェクトを別の表記で記録した会話も置き換える
 mac2 = PathMapper("/private/var/u/demo", "/Users/u", windows=False, aliases=["/var/u/demo"])
 assert mac2.to_store("/var/u/demo/a.py") == "{{CCSHARE_PROJECT}}/a.py"
