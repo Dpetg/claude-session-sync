@@ -108,6 +108,16 @@ let encStatus: Record<string, unknown> = ENC_OFF
 let encReplies: Record<string, Run> = {}
 let choicesError: string | null = null
 
+// ccshare devices --json / restore list --json の答え
+let DEVICES: Record<string, any> = { device: 'devA', idle_days: 30, devices: [
+  { id: 'devA', device: 'devA', me: true, idle: false, os: 'mac', version: '0.25.0', last: '2026-12-29T09:00:00Z', projects: 2, sessions: 5 },
+  { id: 'old-pc', device: 'old-pc', me: false, idle: true, os: 'windows', version: '0.10.0', last: '2026-10-01T00:00:00Z', projects: 1, sessions: 3 },
+] }
+const BACKUPS = { held: null, backups: [
+  { id: '20261228-100000-000000', kind: 'settings', at: '2026-12-28 10:00:00', reason: 'pull', items: ['settings.json'], created: ['rules'] },
+  { id: 'mcp-20261227-100000-000000', kind: 'mcp', at: '2026-12-27 10:00:00', reason: 'pull', items: ['MCP (全作業フォルダ共通 2 件)'], created: [] },
+] }
+
 // pythons: 呼び方 ('python3' / 'python' / 'py -3') ごとの、確認用コードへの答え。無いものは「見つからない」
 function stubs(
   on: any,
@@ -139,6 +149,14 @@ function stubs(
       if (args[1] === 'status') return { value: { exitCode: 0, stdout: JSON.stringify(encStatus), stderr: '' } }
       return { value: encReplies[args[1]] || { exitCode: 0, stdout: '', stderr: '' } }
     }
+    if (args[0] === 'devices') {
+      if (args[1] === 'remove') return { value: { exitCode: 0, stdout: args[2] + ' を登録解除しました (記録 3 件を共有先から削除)。共有したセッションはそのまま残ります。\n', stderr: '' } }
+      return { value: { exitCode: 0, stdout: JSON.stringify(DEVICES), stderr: '' } }
+    }
+    if (args[0] === 'restore') {
+      if (args[1] === 'list') return { value: { exitCode: 0, stdout: JSON.stringify(BACKUPS), stderr: '' } }
+      return { value: { exitCode: 0, stdout: '設定を 2026-12-28 10:00:00 の状態に戻しました: settings.json\n', stderr: '' } }
+    }
     if (args[0] === 'choices' && choicesError) return { value: { exitCode: 1, stdout: '', stderr: choicesError } }
     if (args[0] === 'shared') return { value: { exitCode: 0, stdout: JSON.stringify(shared), stderr: '' } }
     if (args[0] === 'request') return { value: { exitCode: 0, stdout: 'win-pc に共有を頼みました。\n', stderr: '' } }
@@ -147,7 +165,12 @@ function stubs(
       { id: 'a2-gggggggg', key: 'example.com/me/remote', title: 'まだ共有していない題名', last: '2026-12-07 08:00', stored: false, local: false, behind: false, stale: false, root: '/Users/me/Git/remote', suggest: null, requested: false },
     ] }], sessions: [
       { key: 'example.com/me/remote', id: 'r2-eeeeeeee', title: 'Windows で始めた会話 2', last: '2026-12-06 10:00', device: 'win-pc', local: false, behind: false, root: null, suggest: '/Users/me/Git/remote', active: { device: 'win-pc', ago: '5 分前' } },
+    ], worktree: [
+      { key: 'example.com/me/remote', root: '/Users/me/Git/remote', device: 'win-pc', time: '2026-12-07T09:30:00Z', summary: '変更 2 ファイル・新しいファイル 1 件', branch: 'feature' },
     ] }), stderr: '' } }
+    if (args[0] === 'worktree') return { value: args.includes('--force')
+      ? { exitCode: 0, stdout: JSON.stringify({ key: 'example.com/me/remote', lines: ['win-pc の作業中のファイルを引き継ぎました (変更 2 ファイル・新しいファイル 1 件)。', '手元の変更は退避しました'] }), stderr: '' }
+      : { exitCode: 1, stdout: '', stderr: 'ccshare: このデバイスにもコミット前の変更があるので、引き継ぎませんでした。\n手元の変更を退避 (git stash) してから引き継ぐには --force を付けてください。' } }
     if (args[0] === 'search') return { value: { exitCode: 0, stdout: JSON.stringify(SEARCH), stderr: '' } }
     if (args[0] === 'compare') {
       if (args.includes('--keep')) return { value: { exitCode: 0, stdout: 'f1-hhhhhhhh を手元のごみ箱に移しました: /h/.ccshare/trash/x/f1.jsonl\n残したセッション: s2-aaaaaaaa\n', stderr: '' } }
@@ -772,7 +795,7 @@ test('ほかの PC で最近使ったセッションを、取り込んで開く'
   await ui.press({ key: 'pullopen-r2-eeeeeeee' })
   await tick()
   const open = calls.find((c) => c.argv.includes('--pull'))
-  expect(open!.argv.slice(-7)).toEqual(['open', 'r2-eeeeeeee', '--pull', '--project', 'example.com/me/remote', '--root', '/Users/me/Git/remote'])
+  expect(open!.argv.slice(-8)).toEqual(['open', 'r2-eeeeeeee', '--pull', '--project', 'example.com/me/remote', '--take-files', '--root', '/Users/me/Git/remote'])
   await ui.press({ key: 'tab-pull' })
   expect(await ui.find({ type: 'Text', text: /取り込んで、デスクトップアプリで開きました: Windows で始めた会話 2/ })).toBeDefined()
 })
@@ -800,7 +823,79 @@ test('ほかの PC のアプリの一覧を同じ並びで出し、未共有の�
   await ui.press({ key: 'pullopen-a1-ffffffff' })
   await tick()
   const open = calls.find((c) => c.argv.includes('--pull'))
-  expect(open!.argv.slice(-5)).toEqual(['open', 'a1-ffffffff', '--pull', '--project', 'example.com/me/remote'])
+  expect(open!.argv.slice(-6)).toEqual(['open', 'a1-ffffffff', '--pull', '--project', 'example.com/me/remote', '--take-files'])
+})
+
+test('ほかの PC の作業中のファイルを引き継ぐ (手元に変更があれば退避してから)', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-sync-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-pull' })
+  await tick()
+  await ui.press({ key: 'tab-pull' })
+  expect(await ui.find({ type: 'Text', text: /ほかの PC の作業中のファイル/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /win-pc · ブランチ feature · remote/ })).toBeDefined()
+  await ui.press({ key: 'wt-example.com/me/remote|win-pc' })
+  await tick()
+  const first = calls.find((c) => c.argv.includes('worktree'))
+  expect(first!.argv.slice(-7)).toEqual(['worktree', 'take', '--project', 'example.com/me/remote', '--from', 'win-pc', '--json'])
+  await ui.press({ key: 'tab-pull' })
+  expect(await ui.find({ type: 'Text', text: /このデバイスにもコミット前の変更がある/ })).toBeDefined()
+  await ui.press({ key: 'wtf-example.com/me/remote|win-pc' })
+  await tick()
+  const forced = calls.filter((c) => c.argv.includes('worktree'))[1]
+  expect(forced!.argv[forced!.argv.length - 1]).toBe('--force')
+  await ui.press({ key: 'tab-pull' })
+  expect(await ui.find({ type: 'Text', text: /win-pc の作業中のファイルを引き継ぎました/ })).toBeDefined()
+})
+
+test('デバイスの一覧で、使っていない PC を確かめてから登録解除する', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-sync-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-devices' })
+  await tick()
+  expect(await ui.find({ type: 'Text', text: /devA \(このデバイス\)/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /30 日以上使っていません/ })).toBeDefined()
+  expect(await ui.find({ key: 'dev-rm-devA' })).toBeUndefined() // このデバイス自身は外せない
+  await ui.press({ key: 'dev-rm-old-pc' })
+  expect(calls.some((c) => c.argv.includes('remove'))).toBe(false) // 1 回目は確認だけ
+  expect(await ui.find({ type: 'Text', text: /自動でまた登録されます/ })).toBeDefined()
+  await ui.press({ key: 'dev-rm-yes-old-pc' })
+  await tick()
+  expect(calls.find((c) => c.argv.includes('remove'))!.argv.slice(-3)).toEqual(['devices', 'remove', 'old-pc'])
+  expect(await ui.find({ type: 'Text', text: /old-pc を登録解除しました/ })).toBeDefined()
+})
+
+test('取り込みの前の設定に、このデバイスだけ、またはほかのデバイスにも送って戻す', async ($, on) => {
+  const calls: { argv: readonly string[]; stdin?: string }[] = []
+  stubs(on, calls)
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/w/demo' })
+  await $.command.run({ command: 'session-sync-settings', args: '' })
+  await tick()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-devices' })
+  await tick()
+  expect(await ui.find({ type: 'Text', text: /rules \(取り込みで追加されたものを消す\)/ })).toBeDefined()
+  await ui.press({ key: 'restore-20261228-100000-000000' })
+  expect(calls.some((c) => c.argv.includes('restore') && !c.argv.includes('list'))).toBe(false)
+  await ui.press({ key: 'restore-share-20261228-100000-000000' })
+  await tick()
+  expect(calls.find((c) => c.argv.includes('--share'))!.argv.slice(-3)).toEqual(['restore', '20261228-100000-000000', '--share'])
+  expect(await ui.find({ type: 'Text', text: /設定を 2026-12-28 10:00:00 の状態に戻しました/ })).toBeDefined()
+  // MCP の控えには「ほかのデバイスにも送る」は無い (MCP はいつも次の送信で送られる)
+  await ui.press({ key: 'restore-mcp-20261227-100000-000000' })
+  expect(await ui.find({ key: 'restore-share-mcp-20261227-100000-000000' })).toBeUndefined()
+  await ui.press({ key: 'restore-yes-mcp-20261227-100000-000000' })
+  await tick()
+  // 戻したあとは一覧を読み直すので、戻す操作そのものの呼び出しを探す
+  expect(calls.find((c) => c.argv.includes('mcp-20261227-100000-000000'))!.argv.slice(-2)).toEqual(['restore', 'mcp-20261227-100000-000000'])
 })
 
 test('ほかの PC で開いたままのセッションには印を出し、開いたときも注意を出す', async ($, on) => {

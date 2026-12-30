@@ -25,10 +25,10 @@ STORE="$T/A/home/.ccshare/store"
 # まだ何も共有していない: このデバイスのプロジェクトが「共有しない」で並ぶ
 dev python3 "$S" choices | json '
 p = {x["key"]: x for x in s["projects"]}
-assert set(p) == {"example.com/me/app", "notes"}, list(p)
+assert set(p) == {"example.com/me/app", "folder/notes"}, list(p)
 a = p["example.com/me/app"]
 assert a["mode"] == "none" and not a["linked"] and a["local"] == 3 and a["root"].endswith("/work/app"), a
-assert p["notes"]["mode"] == "none" and p["notes"]["local"] == 1, p["notes"]' "未共有のプロジェクトが一覧に出ない"
+assert p["folder/notes"]["mode"] == "none" and p["folder/notes"]["local"] == 1, p["folder/notes"]' "未共有のプロジェクトが一覧に出ない"
 dev python3 "$S" choices --project example.com/me/app | json '
 assert s["mode"] == "none" and [r["id"] for r in s["sessions"]] == ["a3", "a2", "a1"], s
 assert not any(r["on"] for r in s["sessions"]) and all(r["local"] for r in s["sessions"]), s' "未共有のプロジェクトの会話"
@@ -75,7 +75,7 @@ CCSHARE_DESKTOP_DIR="$D" dev python3 "$S" choices --sections | json '
 assert s["found"], s
 g = {x["name"]: x for x in s["sections"]}
 assert list(g) == ["事務所", "勉強"], list(g)
-assert sorted((r["key"], r["id"]) for r in g["事務所"]["sessions"]) == [("example.com/me/app", "a1"), ("notes", "n1")], g["事務所"]
+assert sorted((r["key"], r["id"]) for r in g["事務所"]["sessions"]) == [("example.com/me/app", "a1"), ("folder/notes", "n1")], g["事務所"]
 assert [(r["id"], r["on"]) for r in g["勉強"]["sessions"]] == [("a3", False)], g["勉強"]' "デスクトップアプリのセクション"
 test "$sum_before" = "$(cat "$D/claude_desktop_config.json" "$D"/claude-code-sessions/acc/org/* | cksum)" || fail "アプリのファイルを書き換えた"
 CCSHARE_DESKTOP_DIR="$T/no-desktop" dev python3 "$S" choices --sections | json 'assert s == {"found": False, "sections": []}, s' "アプリが無いときのセクション"
@@ -91,12 +91,12 @@ a = [x for x in s["projects"] if x["key"] == "example.com/me/app"][0]
 assert a["mode"] == "none", a' "共有をやめた表示"
 
 # プロジェクトごと共有する: すべての会話がその場で送られる
-dev python3 "$S" apply '{"projects": {"example.com/me/app": "all", "notes": "all"}}' >/dev/null
+dev python3 "$S" apply '{"projects": {"example.com/me/app": "all", "folder/notes": "all"}}' >/dev/null
 for i in a1 a2 a3; do test -f "$P/$i.jsonl" || fail "すべて共有で $i が送られていない"; done
-test -f "$STORE/projects/notes/sessions/n1.jsonl" || fail "git ではないフォルダのプロジェクトが送られていない"
+test -f "$STORE/projects/folder_notes/sessions/n1.jsonl" || fail "git ではないフォルダのプロジェクトが送られていない"
 dev python3 "$S" choices | json '
 m = {x["key"]: x["mode"] for x in s["projects"]}
-assert m == {"example.com/me/app": "all", "notes": "all"}, m' "すべて共有の表示"
+assert m == {"example.com/me/app": "all", "folder/notes": "all"}, m' "すべて共有の表示"
 
 # 入力欄の上の帯のボタン: まだリンクしていない git のフォルダの今のセッションを、その場で共有する / やめる
 PB="$T/A/home/work/band"; git clone -q "$T/origin" "$PB"; git -C "$PB" remote set-url origin git@example.com:me/band.git

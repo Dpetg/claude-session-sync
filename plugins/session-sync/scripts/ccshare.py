@@ -62,7 +62,9 @@ OPTIONAL_ITEMS = ["rules"]
 #   plans:        プランモードで作ったプラン (~/.claude/plans/<slug>.md)。セッションと一緒に送る
 #   file-history: 編集前のスナップショット (~/.claude/file-history/<セッションID>/)。別デバイスでもチェックポイントを戻せる
 #   mcp:          ~/.claude.json の MCP サーバ設定 (user / local スコープ)。環境変数・ヘッダの値などの秘密は送らない
-LINKED_ITEMS = {"plans": True, "file-history": False, "mcp": False}
+#   plugins:      入れているプラグイン (user スコープ) とマーケットプレイス。ほかのデバイスにも同じものを入れる
+#   worktree:     作業フォルダのコミット前の変更 (git の無いフォルダはファイルそのもの)。受け取りは worktree take
+LINKED_ITEMS = {"plans": True, "file-history": False, "mcp": False, "plugins": False, "worktree": False}
 # 認証情報や端末固有のデータなので共有しない
 NEVER_ITEMS = [".credentials.json", "settings.local.json", "projects", "sessions", "session-env",
                "shell-snapshots", "statsig", "todos", "ide", "file-history", "backups", "plugins"]
@@ -654,6 +656,10 @@ def _store_commit(cfg, message):
         record_desktop(cfg)
     except Exception as e:  # noqa: アプリの記録を読めなくても、送るのは止めない
         print("ccshare: デスクトップアプリの一覧を読めませんでした: {}".format(e), file=sys.stderr)
+    try:
+        record_device(cfg)
+    except Exception as e:  # noqa
+        print("ccshare: デバイスの記録を書けませんでした: {}".format(e), file=sys.stderr)
     st = repo_path(cfg)
     encrypted = store_encryption(cfg)
     if encrypted:
@@ -1240,25 +1246,114 @@ def safe_key(key):
 
 
 def find_project(cfg, path=None):
+    """path を含むリンク済みの作業フォルダ。入れ子になっているときは一番内側のもの。"""
     path = Path(path or os.getcwd()).resolve()
+    best = (None, None)
     for key, root in cfg.get("projects", {}).items():
-        if under(path, root):
-            return key, root
+        if under(path, root) and (not best[1] or len(str(root)) > len(str(best[1]))):
+            best = (key, root)
+    return best
+
+
+def git_top(path):
+    try:
+        return run(["git", "rev-parse", "--show-toplevel"], cwd=str(path), check=False).stdout.strip() or None
+    except OSError:
+        return None
+
+
+# ---------------------------------------------------------------- git の無いフォルダ
+# git の無いフォルダは、ホームからの相対パスで「folder/Documents/notes」のようなキーにする。ほかのデバイスでも
+# 同じ場所 (ホームからの相対位置) にあれば、名前を付けなくても同じ作業フォルダとして自動でつながる。
+# ホームそのものや、その上のフォルダは広すぎるので作業フォルダにしない。
+
+FOLDER_PREFIX = "folder/"
+
+
+def too_broad(path):
+    """ホーム・ホームより上・ドライブの一番上のように、作業フォルダとして扱うには広すぎるフォルダか。"""
+    p = Path(path).resolve()
+    home = home_dir().resolve()
+    return p == Path(p.anchor) or same_path(p, home) or under(home, p) or len(p.parts) <= 1
+
+
+def is_folder_key(key):
+    return isinstance(key, str) and key.startswith(FOLDER_PREFIX)
+
+
+def folder_parts(path):
+    """ホームからの相対パスの部品。ホームの外なら最後の名前だけ。"""
+    p = Path(path).resolve()
+    home = home_dir().resolve()
+    if under(p, home) and not same_path(p, home):
+        return list(p.relative_to(home).parts)
+    return [p.name]
+
+
+def stored_folder_projects(cfg):
+    """共有先にある git の無い作業フォルダ: [(キー, [各デバイスでのホームからの相対パスの部品 (小文字)])]"""
+    out = []
+    pdir = store_path(cfg) / "projects"
+    for d in sorted(pdir.iterdir()) if pdir.is_dir() else ():
+        info = load_json(d / "project.json", None)
+        key = info.get("key") if isinstance(info, dict) else None
+        # 以前の版で `link --key 名前` で登録したもの (キーに / が無い) も、同じ場所ならつなぐ
+        if not key or not (is_folder_key(key) or "/" not in key):
+            continue
+        rels = [[x.lower() for x in home_relative(v["path"], v.get("home"))]
+                for v in (info.get("devices") or {}).values() if isinstance(v, dict) and v.get("path")]
+        if is_folder_key(key):
+            rels.append([x.lower() for x in key[len(FOLDER_PREFIX):].split("/") if x])
+        out.append((key, rels))
+    return out
+
+
+def folder_match(cfg, path):
+    """path か、その上のフォルダ (ホームの手前まで) と同じ場所にある、共有先の git の無い作業フォルダ: (キー, フォルダ)"""
+    stored = stored_folder_projects(cfg)
+    if not stored:
+        return None, None
+    p = Path(path).resolve()
+    for c in [p] + list(p.parents):
+        if too_broad(c):
+            break
+        parts = [x.lower() for x in folder_parts(c)]
+        for key, rels in stored:
+            if parts in rels:
+                return key, str(c)
     return None, None
 
 
-def default_project_key(path=None):
-    """未リンクのディレクトリを登録するときに使うキー (git remote、無ければフォルダ名)。git の外なら None。"""
+def folder_key(cfg, path):
+    key, _root = folder_match(cfg, path) if cfg else (None, None)
+    return key or FOLDER_PREFIX + "/".join(folder_parts(path))
+
+
+def project_identity(cfg, path=None):
+    """まだリンクしていないフォルダを作業フォルダとして登録するときの (キー, フォルダ)。
+    git の中なら git の一番上と remote (無ければフォルダ名)、git でなければ共有先の同じ場所のもの
+    (無ければ folder/<ホームからの相対パス>)。ホームのように広すぎるなら (None, None)。"""
     path = Path(path or os.getcwd()).resolve()
-    top = run(["git", "rev-parse", "--show-toplevel"], cwd=path, check=False).stdout.strip()
-    if not top:
-        return None
-    return git_remote_key(top) or Path(top).resolve().name
+    top = git_top(path)
+    if top:
+        top = str(Path(top).resolve())
+        return git_remote_key(top) or Path(top).name, top
+    if not path.is_dir() or too_broad(path):
+        return None, None
+    key, root = folder_match(cfg, path) if cfg else (None, None)
+    if key:
+        return key, root
+    return FOLDER_PREFIX + "/".join(folder_parts(path)), str(path)
+
+
+def default_project_key(path=None, cfg=None):
+    """未リンクのディレクトリを登録するときに使うキー。広すぎるフォルダなら None。"""
+    return project_identity(cfg, path)[0]
 
 
 def link_project(cfg, path, key=None, quiet=False):
     path = str(Path(path).resolve())
-    key = key or git_remote_key(path) or Path(path).name
+    key = key or git_remote_key(path) or (folder_key(cfg, path) if not git_top(path) else Path(path).name)
     cfg.setdefault("projects", {})[key] = path
     save_config(cfg)
     pj = store_path(cfg) / "projects" / safe_key(key) / "project.json"
@@ -1277,8 +1372,13 @@ def auto_link(cfg, path=None):
     if key:
         return (None, None) if project_excluded(cfg, key) else (key, root)
     path = Path(path or os.getcwd()).resolve()
-    top = run(["git", "rev-parse", "--show-toplevel"], cwd=path, check=False).stdout.strip()
+    top = git_top(path)
     if not top:
+        # git の無いフォルダ: ほかのデバイスで同じ場所 (ホームからの相対位置) のフォルダを共有していればつなぐ
+        fk, froot = folder_match(cfg, path)
+        if fk and not project_excluded(cfg, fk) and not find_project(cfg, froot)[0]:
+            link_project(cfg, froot, fk)
+            return fk, str(Path(froot).resolve())
         return None, None
     rk = git_remote_key(top)
     if rk and not project_excluded(cfg, rk) and (store_path(cfg) / "projects" / safe_key(rk)).is_dir():
@@ -1295,20 +1395,19 @@ def target_projects(cfg, args):
             print("同期から除外している作業フォルダ: {}".format(", ".join(skipped)))
         return [(k, r) for k, r in cfg.get("projects", {}).items() if k not in excluded]
     here, _r = find_project(cfg, getattr(args, "project", None))
-    here = here or default_project_key(getattr(args, "project", None))
+    here = here or default_project_key(getattr(args, "project", None), cfg)
     if here in excluded:
         print("この作業フォルダ ({}) は同期から除外しています (戻すには include project)。".format(here))
         return []
     key, root = auto_link(cfg, getattr(args, "project", None))
     if not key and args.cmd == "push":
         # 初めて push する作業フォルダは自動で登録する
-        path = Path(getattr(args, "project", None) or os.getcwd()).resolve()
-        top = run(["git", "rev-parse", "--show-toplevel"], cwd=path, check=False).stdout.strip()
-        if not top:
-            print("git リポジトリの外なので、セッションは送らず設定だけを扱います (git 以外のフォルダは `link --key` で登録)。")
+        key, root = project_identity(cfg, getattr(args, "project", None))
+        if not key:
+            print("ホームフォルダ (またはそれより上) なので、セッションは送らず設定だけを扱います。"
+                  "作業用のフォルダを作って、そこで Claude Code を開いてください。")
             return []
-        root = str(Path(top).resolve())
-        key = link_project(cfg, root)
+        key = link_project(cfg, root, key)
     if not key and args.cmd == "pull":
         print("このディレクトリはリンクされていないので、設定だけを取り込みました。")
         return []
@@ -1346,6 +1445,28 @@ def file_digest(p):
     return hashlib.sha256(data).hexdigest()
 
 
+MANIFEST_MAX = int(os.environ.get("CCSHARE_MANIFEST_MAX") or 20000)
+
+
+def walk_files(root, pats, limit=MANIFEST_MAX):
+    """git の無いフォルダのファイル (root からの相対パス、/ 区切り)。除外するフォルダの中には入らない。
+    多すぎるときは limit 件で打ち切る。"""
+    root = Path(root)
+    out = []
+    for d, dirs, names in os.walk(str(root)):
+        rd = os.path.relpath(d, str(root)).replace("\\", "/")
+        rd = "" if rd == "." else rd + "/"
+        dirs[:] = sorted(x for x in dirs if x != ".git" and not ignored(rd + x + "/", pats)
+                         and not os.path.islink(os.path.join(d, x)))
+        for n in sorted(names):
+            rel = rd + n
+            if not ignored(rel, pats):
+                out.append(rel)
+                if len(out) >= limit:
+                    return out
+    return out
+
+
 def build_manifest(root):
     root = Path(root)
     pats = load_ignores(root)
@@ -1358,7 +1479,7 @@ def build_manifest(root):
             "dirty": bool(run(["git", "status", "--porcelain"], cwd=root, check=False).stdout.strip()),
         }
     else:
-        rels = [str(p.relative_to(root)).replace("\\", "/") for p in root.rglob("*") if p.is_file()]
+        rels = walk_files(root, pats) if not too_broad(root) else []
         git = None
     files = {}
     for rel in sorted(rels):
@@ -1401,6 +1522,428 @@ def report_verify(key, root, st, limit=20):
             print("    {} ({}件): {}{}".format(label, len(items), ", ".join(items[:limit]),
                                             " ..." if len(items) > limit else ""))
     return False
+
+
+# ---------------------------------------------------------------- 作業中のファイルの引き継ぎ
+# 作業フォルダのコミット前の変更を、ほかのデバイスで続きから作業できるように共有先に置く。
+#   git の作業フォルダ: HEAD からの変更 (git diff --binary HEAD)・追跡していない新しいファイル・
+#                       まだ push していないコミット (git bundle)。受け取る側は同じコミットの上に変更を重ねる。
+#   git の無いフォルダ: フォルダのファイルそのもの (受け取る側では、違うファイルを控えてから上書きする。消しはしない)。
+# 置き場所: projects/<key>/worktree/<デバイス>/{info.json, changes.patch, commits.bundle, files/<相対パス>}
+# .ccshareignore・既定の除外 (.env など) に当たるファイルと、秘密情報を含むファイルは送らない (secrets warn のときだけ送る)。
+# 送る: items add worktree なら push のたび (答えるごとの自動送信も含む)、または worktree send。
+# 受け取る: worktree take (設定画面の「取り込み」タブの「引き継ぐ」)。手元を勝手に書き換えないよう、自動では受け取らない。
+
+WT_FILE_LIMIT = int(os.environ.get("CCSHARE_WT_FILE_LIMIT") or 10 * 1024 * 1024)
+WT_TOTAL_LIMIT = int(os.environ.get("CCSHARE_WT_TOTAL_LIMIT") or 50 * 1024 * 1024)
+WT_MAX_FILES = int(os.environ.get("CCSHARE_WT_MAX_FILES") or 2000)
+
+
+def run_bytes(cmd, cwd=None, inp=None):
+    """出力をバイト列のまま受け取る (Shift_JIS などのファイルの差分を壊さないため)。"""
+    return subprocess.run(cmd, cwd=cwd, input=inp, capture_output=True, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+
+
+def git_text(root, *a):
+    r = run(["git", "-c", "core.quotepath=false"] + list(a), cwd=str(root), check=False)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def git_z(root, *a):
+    r = run_bytes(["git", "-c", "core.quotepath=false"] + list(a), cwd=str(root))
+    return [x.decode("utf-8", "surrogateescape") for x in r.stdout.split(b"\0") if x] if r.returncode == 0 else []
+
+
+def worktree_root_dir(cfg, key):
+    return project_store(cfg, key) / "worktree"
+
+
+def worktree_dir(cfg, key, dev=None):
+    return worktree_root_dir(cfg, key) / safe_key(dev or device_id(cfg))
+
+
+def has_secret(data):
+    """送ってよいか確かめる: 秘密情報の種類の要約 (無ければ空)。バイナリは調べない。"""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    filt = SecretFilter("warn")
+    filt(text)
+    return filt.summary() if filt.found else ""
+
+
+def rel_path(base, rel):
+    """共有先のファイル名 (/ 区切り) を base の下のパスにする。外に出る名前は None。"""
+    return Path(base).joinpath(*rel.split("/")) if safe_rel(rel) else None
+
+
+def is_git_root(root):
+    top = git_top(root)
+    return bool(top) and same_path(top, root)
+
+
+def collect_worktree(cfg, root):
+    """作業フォルダの、ほかのデバイスに渡す作業中の状態を集める (共有先にはまだ書かない)。
+    戻り値: {"info": {...}, "patch": bytes, "bundle": bytes or None, "files": {相対パス: bytes}}。渡すものが無ければ None。"""
+    root = Path(root)
+    pats = load_ignores(root)
+    mode = secret_mode(cfg)
+    skipped, warned = [], []
+    files, total = {}, 0
+
+    def take_file(rel):
+        nonlocal total
+        p = root / rel
+        if not safe_rel(rel) or ignored(rel, pats) or not p.is_file() or p.is_symlink():
+            return
+        size = p.stat().st_size
+        if size > WT_FILE_LIMIT or total + size > WT_TOTAL_LIMIT or len(files) >= WT_MAX_FILES:
+            skipped.append(rel + " (大きすぎるため)")
+            return
+        data = p.read_bytes()
+        found = has_secret(data)
+        if found:
+            if mode != "warn":
+                skipped.append("{} ({})".format(rel, found))
+                return
+            warned.append("{} ({})".format(rel, found))
+        files[rel] = data
+        total += size
+
+    info = {"device": device_id(cfg), "os": os_name(), "time": now(), "root": str(root)}
+    patch, bundle = b"", None
+    if is_git_root(root):
+        head = git_text(root, "rev-parse", "--verify", "-q", "HEAD")
+        info.update(git=True, base=head, branch=git_text(root, "rev-parse", "--abbrev-ref", "HEAD"))
+        changed = []
+        if head:
+            for rel in sorted(set(git_z(root, "diff", "--name-only", "-z", "HEAD"))):
+                p = root / rel
+                if ignored(rel, pats):
+                    continue
+                if p.is_file():
+                    size = p.stat().st_size
+                    if size > WT_FILE_LIMIT:
+                        skipped.append(rel + " (大きすぎるため)")
+                        continue
+                    found = has_secret(p.read_bytes())
+                    if found:
+                        if mode != "warn":
+                            skipped.append("{} ({})".format(rel, found))
+                            continue
+                        warned.append("{} ({})".format(rel, found))
+                changed.append(rel)
+            if len(changed) > WT_MAX_FILES:
+                raise RuntimeError("変更したファイルが多すぎるため ({} 件)、作業中のファイルは送りませんでした。".format(len(changed)))
+            parts = []
+            for rel in changed:
+                r = run_bytes(["git", "diff", "--binary", "--no-color", "--no-ext-diff", "HEAD", "--", ":(literal)" + rel], cwd=str(root))
+                if r.returncode == 0:
+                    parts.append(r.stdout)
+            patch = b"".join(parts)
+            if len(patch) > WT_TOTAL_LIMIT:
+                raise RuntimeError("変更が大きすぎるため ({})、作業中のファイルは送りませんでした。".format(human(len(patch))))
+            total += len(patch)
+            # まだ push していないコミット (ほかのデバイスには無いので、一緒に渡す)
+            remotes = git_text(root, "remote")
+            ahead = git_text(root, "rev-list", "--count", "HEAD", "--not", "--remotes") if remotes else None
+            if ahead and ahead != "0":
+                info["commits"] = int(ahead)
+                with tempfile.TemporaryDirectory() as td:
+                    bf = Path(td) / "commits.bundle"
+                    r = run_bytes(["git", "bundle", "create", "-q", str(bf), "HEAD", "--not", "--remotes"], cwd=str(root))
+                    if r.returncode == 0 and bf.is_file():
+                        if total + bf.stat().st_size > WT_TOTAL_LIMIT:
+                            skipped.append("まだ push していないコミット {} 件 (大きすぎるため。git push してください)".format(ahead))
+                        else:
+                            bundle = bf.read_bytes()
+                            total += len(bundle)
+        info["changed"] = changed
+        untracked = git_z(root, "ls-files", "-z", "-o", "--exclude-standard") if head else \
+            git_z(root, "ls-files", "-z", "-co", "--exclude-standard")
+        for rel in sorted(untracked):
+            take_file(rel)
+    else:
+        if too_broad(root):
+            return None
+        info.update(git=False, base=None, branch=None, changed=[])
+        rels = walk_files(root, pats, limit=WT_MAX_FILES + 1)
+        if len(rels) > WT_MAX_FILES:
+            raise RuntimeError("ファイルが多すぎるため ({} 件を超える)、作業中のファイルは送りませんでした。"
+                               ".ccshareignore で外すファイルを書いてください。".format(WT_MAX_FILES))
+        for rel in rels:
+            take_file(rel)
+    info["files"] = sorted(files)
+    info["skipped"] = skipped
+    info["warned"] = warned
+    if not patch and not bundle and not files and not skipped:
+        return None
+    h = hashlib.sha256()
+    h.update(patch)
+    h.update(b"\0bundle\0" + (git_text(root, "rev-parse", "HEAD").encode() if bundle else b""))
+    for rel in sorted(files):
+        h.update(b"\0" + rel.encode("utf-8", "surrogateescape") + b"\0" + hashlib.sha256(files[rel]).digest())
+    info["digest"] = h.hexdigest()[:20]
+    info["size"] = total
+    return {"info": info, "patch": patch, "bundle": bundle, "files": files}
+
+
+def save_worktree(cfg, key, snap):
+    """集めた作業中の状態を共有先の worktree/<このデバイス>/ に書く。snap が None なら消す。変わったか (bool) を返す。"""
+    d = worktree_dir(cfg, key)
+    old = load_json(d / "info.json", None)
+    if snap is None:
+        if d.exists():
+            shutil.rmtree(d)
+            return True
+        return False
+    if isinstance(old, dict) and old.get("digest") == snap["info"]["digest"]:
+        return False
+    keep = {"info.json"}
+    if snap["patch"]:
+        write_bytes(d / "changes.patch", snap["patch"])
+        keep.add("changes.patch")
+    if snap["bundle"]:
+        write_bytes(d / "commits.bundle", snap["bundle"])
+        keep.add("commits.bundle")
+    for rel, data in snap["files"].items():
+        dst = rel_path(d / "files", rel)
+        if not dst.is_file() or dst.read_bytes() != data:
+            write_bytes(dst, data)
+        keep.add("files/" + rel)
+    for f in sorted(d.rglob("*"), reverse=True):
+        rel = str(f.relative_to(d)).replace("\\", "/")
+        if f.is_file() and rel not in keep:
+            f.unlink()
+        elif f.is_dir() and not any(f.iterdir()):
+            f.rmdir()
+    save_json(d / "info.json", snap["info"])
+    return True
+
+
+def push_worktree(cfg, key, root):
+    """このデバイスの作業中の状態を送る。表示用の行を返す。"""
+    try:
+        snap = collect_worktree(cfg, root)
+    except RuntimeError as e:
+        return ["  作業中のファイル: " + str(e)]
+    changed = save_worktree(cfg, key, snap)
+    if not snap:
+        return ["  作業中のファイル: コミット前の変更はありません。"] if changed else []
+    i = snap["info"]
+    lines = []
+    if changed:
+        lines.append("  作業中のファイル: {} を送りました。".format(worktree_summary(i)))
+    for rel in i["skipped"][:20]:
+        lines.append("    送らなかったファイル: " + rel)
+    for rel in i["warned"][:20]:
+        lines.append("    秘密情報: {} をそのまま送りました。".format(rel))
+    return lines
+
+
+def worktree_summary(i):
+    bits = []
+    if i.get("changed"):
+        bits.append("変更 {} ファイル".format(len(i["changed"])))
+    if i.get("files"):
+        bits.append(("新しいファイル {} 件" if i.get("git") else "ファイル {} 件").format(len(i["files"])))
+    if i.get("commits"):
+        bits.append("まだ push していないコミット {} 件".format(i["commits"]))
+    return "・".join(bits) or "変更なし"
+
+
+def worktree_snapshots(cfg, key, others=True):
+    """共有先にある作業中の状態: {デバイス: info}。others なら、このデバイスのものは除く。"""
+    out = {}
+    d = worktree_root_dir(cfg, key)
+    me = safe_key(device_id(cfg))
+    for sub in sorted(d.iterdir()) if d.is_dir() else ():
+        i = load_json(sub / "info.json", None)
+        if not isinstance(i, dict) or (others and sub.name == me):
+            continue
+        out[str(i.get("device") or sub.name)] = dict(i, _dir=str(sub))
+    return out
+
+
+def worktree_pending(cfg, state, key):
+    """まだ引き継いでいない、ほかのデバイスの作業中の状態: [info] (新しい順)"""
+    taken = state.get("worktree_taken", {}).get(key, {})
+    rows = [i for dev, i in worktree_snapshots(cfg, key).items() if taken.get(dev) != i.get("digest")]
+    return sorted(rows, key=lambda i: i.get("time", ""), reverse=True)
+
+
+def worktree_notice(cfg, state, key):
+    rows = worktree_pending(cfg, state, key)
+    if not rows:
+        return None
+    i = rows[0]
+    return ("{} に作業中のファイルがあります ({}, {})。続きから作業するには /session-sync:worktree take "
+            "(または設定画面の「取り込み」の「引き継ぐ」)。".format(i.get("device"), worktree_summary(i), i.get("time", "")))
+
+
+def backup_file(p, root, stamp):
+    """上書きする前の手元のファイルを ~/.ccshare/backup-worktree/<時刻>/ に控える。"""
+    dst = ccshare_dir() / "backup-worktree" / stamp / str(Path(p).relative_to(root))
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(str(p), str(dst))
+
+
+def take_worktree(cfg, state, key, root, dev=None, force=False):
+    """ほかのデバイスの作業中の状態を、このデバイスの作業フォルダに重ねる。表示用の行を返す。"""
+    snaps = worktree_snapshots(cfg, key)
+    if dev:
+        match = [d for d in snaps if d == dev or safe_key(d) == safe_key(dev)]
+        if not match:
+            raise RuntimeError("{} の作業中のファイルは共有先にありません (ある: {})。".format(dev, ", ".join(snaps) or "なし"))
+        dev = match[0]
+    elif snaps:
+        dev = max(snaps, key=lambda d: snaps[d].get("time", ""))
+    else:
+        raise RuntimeError("ほかのデバイスの作業中のファイルは共有先にありません。元のデバイスで /session-sync:worktree send を実行してください。")
+    i = snaps[dev]
+    d = Path(i["_dir"])
+    root = Path(root)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    lines = []
+    backups = []
+    git = is_git_root(root)
+    if i.get("git") and not git:
+        raise RuntimeError("{} は git の作業フォルダではありません。先に git clone してから引き継いでください。".format(root))
+    if git and i.get("git"):
+        # 1. 手元の状態を確かめる (勝手に消さない)
+        mine = collect_worktree(cfg, root)
+        if mine and mine["info"]["digest"] == i.get("digest"):
+            state.setdefault("worktree_taken", {}).setdefault(key, {})[dev] = i.get("digest")
+            return ["すでに {} と同じ作業中の状態です。".format(dev)]
+        dirty = bool(git_text(root, "status", "--porcelain"))
+        if dirty and not force:
+            raise RuntimeError("このデバイスにもコミット前の変更があるので、引き継ぎませんでした。\n"
+                               "手元の変更を退避 (git stash) してから引き継ぐには --force を付けてください。"
+                               "退避したものは git stash pop で戻せます。")
+        # 2. コミットをそろえる: まだ push していないコミットは bundle から、それ以外は git fetch で
+        base = i.get("base")
+        if (d / "commits.bundle").is_file():
+            r = run(["git", "fetch", "-q", str(d / "commits.bundle"), "HEAD"], cwd=str(root), check=False)
+            if r.returncode != 0:
+                lines.append("まだ push していないコミットを読み込めませんでした: " + r.stderr.strip())
+        has = lambda c: run(["git", "cat-file", "-e", c + "^{commit}"], cwd=str(root), check=False).returncode == 0
+        if base and not has(base):
+            run(["git", "fetch", "-q", "--all"], cwd=str(root), check=False)
+        if base and not has(base):
+            raise RuntimeError("{} が作業していたコミット {} がこのデバイスにありません。{} で git push してから、もう一度試してください。"
+                               .format(dev, base[:10], dev))
+        if dirty:
+            run(["git", "stash", "push", "-u", "-q", "-m", "session-sync: worktree take の前の退避 " + stamp], cwd=str(root))
+            lines.append("手元の変更は退避しました (git stash list で確認、git stash pop で戻せます)。")
+        # 3. ブランチとコミットを合わせる (手元に変更が無いので、切り替えても何も失わない)
+        branch = i.get("branch")
+        cur = git_text(root, "rev-parse", "--abbrev-ref", "HEAD")
+        if branch and branch != "HEAD" and cur != branch:
+            if run(["git", "switch", "-q", branch], cwd=str(root), check=False).returncode != 0:
+                run(["git", "switch", "-q", "-c", branch, base], cwd=str(root))
+            lines.append("ブランチを {} に切り替えました ({} と同じ)。".format(branch, dev))
+        head = git_text(root, "rev-parse", "HEAD")
+        if base and head != base:
+            if run(["git", "merge-base", "--is-ancestor", head, base], cwd=str(root), check=False).returncode == 0:
+                if branch == "HEAD":
+                    run(["git", "checkout", "-q", base], cwd=str(root))
+                else:
+                    run(["git", "merge", "-q", "--ff-only", base], cwd=str(root))
+                lines.append("{} と同じコミット {} まで進めました。".format(dev, base[:10]))
+            else:
+                lines.append("注意: このデバイスは {} と違うコミット ({}) にいるので、{} の変更をその上に重ねます。".format(
+                    dev, (head or "-")[:10], dev))
+        # 4. 変更を重ねる
+        patch = d / "changes.patch"
+        if patch.is_file() and patch.stat().st_size:
+            r = run(["git", "apply", "--binary", "--whitespace=nowarn", str(patch)], cwd=str(root), check=False)
+            if r.returncode != 0:
+                r = run(["git", "apply", "--3way", "--binary", "--whitespace=nowarn", str(patch)], cwd=str(root), check=False)
+                if r.returncode != 0:
+                    lines.append("一部の変更が手元の内容とぶつかりました。<<<<<<< の印のあるファイルを直してください:\n" +
+                                 (r.stderr.strip() or r.stdout.strip()))
+                else:
+                    lines.append("手元の内容と合わせて変更を重ねました (3-way)。")
+            run(["git", "reset", "-q"], cwd=str(root), check=False)  # 重ねた変更はコミット前の状態に (ステージしない)
+    elif i.get("git") is False and git:
+        lines.append("注意: {} では git の無いフォルダでした。ファイルを上書きして重ねます。".format(dev))
+    # 5. 新しいファイル (git の無いフォルダは全ファイル)。違う内容の手元のファイルは控えてから上書きする
+    n = 0
+    for rel in i.get("files", []):
+        src, dst = rel_path(d / "files", rel), rel_path(root, rel)
+        if not src or not src.is_file():
+            continue
+        data = src.read_bytes()
+        if dst.is_file():
+            if dst.read_bytes() == data:
+                continue
+            backup_file(dst, root, stamp)
+            backups.append(rel)
+        write_bytes(dst, data)
+        n += 1
+    state.setdefault("worktree_taken", {}).setdefault(key, {})[dev] = i.get("digest")
+    lines.insert(0, "{} の作業中のファイルを引き継ぎました ({}, {} 時点)。".format(dev, worktree_summary(i), i.get("time", "")))
+    if n:
+        lines.append("ファイルを {} 件置きました。".format(n))
+    if backups:
+        lines.append("上書きした手元のファイル {} 件は {} に控えました。".format(len(backups), ccshare_dir() / "backup-worktree" / stamp))
+    for rel in i.get("skipped", [])[:20]:
+        lines.append("  {} が送らなかったファイル: {}".format(dev, rel))
+    lines.append("{} にも同じ変更が残っています。{} で続けるときは、先にこのデバイスで送ってから {} で引き継いでください。".format(dev, dev, dev))
+    return lines
+
+
+def cmd_worktree(args):
+    """作業中のファイル (コミット前の変更) を、ほかのデバイスに渡す / 受け取る。"""
+    cfg = load_config()
+    store_fetch(cfg)
+    state = load_state()
+    key, root = resolve_project(cfg, args.project) if args.project else (None, None)
+    if not key:
+        key, root = auto_link(cfg)
+        if not key:
+            key, root = resolve_project(cfg, None)
+    if args.action in ("send", "take") and not root:
+        raise RuntimeError("作業フォルダ {} はこのデバイスにリンクしていません。先に取り込んでください。".format(key))
+    out = {"key": key, "root": root}
+    if args.action == "send":
+        if key not in cfg.get("projects", {}):
+            link_project(cfg, root, key, quiet=True)
+        lines = push_worktree(cfg, key, root) or ["  作業中のファイル: 前に送ったときから変わっていません。"]
+        lines = [l.strip() for l in lines]
+        store_commit(cfg, "ccshare: worktree from {}".format(device_id(cfg)))
+    elif args.action == "take":
+        lines = take_worktree(cfg, state, key, root, args.device, args.force)
+        save_state(state)
+    elif args.action == "clear":
+        lines = ["このデバイスの作業中のファイルを共有先から消しました。" if save_worktree(cfg, key, None)
+                 else "このデバイスの作業中のファイルは共有先にありません。"]
+        store_commit(cfg, "ccshare: worktree clear from {}".format(device_id(cfg)))
+    else:
+        snaps = worktree_snapshots(cfg, key, others=False)
+        taken = state.get("worktree_taken", {}).get(key, {})
+        me = device_id(cfg)
+        lines = ["[{}] {}".format(key, root or "(このデバイスにはリンクしていません)"),
+                 "自動で送る: {}".format("オン (push のたび)" if linked_items(cfg).get("worktree") else
+                                       "オフ (送るときは /session-sync:worktree send、いつも送るには items add worktree)")]
+        if not snaps:
+            lines.append("共有先に作業中のファイルはありません。")
+        rows = []
+        for dev, i in sorted(snaps.items(), key=lambda kv: kv[1].get("time", ""), reverse=True):
+            mine = safe_key(dev) == safe_key(me)
+            lines.append("- {}{}: {} ({}, ブランチ {}, コミット {}){}".format(
+                dev, " (このデバイス)" if mine else "", worktree_summary(i), i.get("time", ""),
+                i.get("branch") or "-", (i.get("base") or "-")[:10],
+                "" if mine else " 引き継ぎ済み" if taken.get(dev) == i.get("digest") else " まだ引き継いでいません"))
+            rows.append(dict({k: v for k, v in i.items() if not k.startswith("_")},
+                             mine=mine, taken=taken.get(dev) == i.get("digest")))
+        out["snapshots"] = rows
+    out["lines"] = lines
+    if args.json:
+        print_json(out)
+    else:
+        print("\n".join(lines))
 
 
 # ---------------------------------------------------------------- セッション
@@ -1970,8 +2513,11 @@ def push_project(cfg, state, key, root):
     save_json(project_store(cfg, key) / "manifest.json", m)
     lines.append("[{}] セッション {} 件・メモリ {} 件{}を送信、ファイル {} 件のマニフェストを記録".format(
         key, n, mn, "".join("・" + e for e in extra), len(m["files"])))
-    if m.get("git") and m["git"].get("dirty"):
-        lines.append("  注意: 未コミットの変更があります。ファイルは Git で別途共有してください。")
+    if items["worktree"]:
+        lines += push_worktree(cfg, key, root)
+    elif m.get("git") and m["git"].get("dirty"):
+        lines.append("  注意: 未コミットの変更があります。ほかのデバイスに渡すには /session-sync:worktree send "
+                     "(いつも渡すには items add worktree)。")
     for sid in conflicts:
         lines.append("  競合: {} は別のデバイスでも更新されています。先に pull してください。".format(sid))
     for rel in mconf:
@@ -2027,6 +2573,9 @@ def pull_project(cfg, state, key, root, skip=()):
             lines += mcp_lines(*pull_mcp(cfg, state, key, root), label="この作業フォルダ")
         except RuntimeError as e:
             lines.append("  " + str(e))
+    note = worktree_notice(cfg, state, key)
+    if note:
+        lines.append("  作業中のファイル: " + note)
     return lines, total
 
 
@@ -2160,7 +2709,38 @@ def store_options(cfg):
 
 
 def config_items(cfg):
-    return CONFIG_ITEMS + [i for i in store_options(cfg).get("extra_items", []) if i not in CONFIG_ITEMS]
+    items = CONFIG_ITEMS + [i for i in store_options(cfg).get("extra_items", []) if i not in CONFIG_ITEMS]
+    return items + [i for i in settings_refs(cfg) if i not in items]
+
+
+# settings.json から ~/.claude の中のファイルを呼んでいるもの (ステータスラインのスクリプトなど)。
+# 設定だけ届いてスクリプトが無いと動かないので、設定と一緒に共有する
+SETTINGS_REF_SKIP = set(NEVER_ITEMS) | {"settings.json", ".claude.json", "plugins", "projects", "local"}
+
+
+def settings_refs(cfg):
+    """settings.json (手元と共有先) が参照している ~/.claude 直下のファイル・フォルダの名前"""
+    st = store_path(cfg) / "config"
+    texts = []
+    for p in [claude_dir() / "settings.json", st / "settings.json"] + sorted(st.glob("settings.*.json")):
+        try:
+            texts.append(json.dumps(load_json(p, {}), ensure_ascii=False).replace("\\\\", "/"))
+        except (OSError, ValueError):
+            pass
+    homes = {"~", "$HOME", "${HOME}", "%USERPROFILE%", "$env:USERPROFILE", PH_HOME}
+    for h in (home_dir(), Path(os.path.realpath(home_dir()))):
+        homes.add(str(h).replace("\\", "/"))
+    alts = "|".join(re.escape(h) for h in sorted(homes, key=len, reverse=True))
+    dirs = [r"(?:%s)/\.claude" % alts]
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        dirs.append(re.escape(str(claude_dir()).replace("\\", "/")))
+    names = []
+    for t in texts:
+        for m in re.finditer(r"(?:%s)/([^/\\\s\"'`;|&<>()*?]+)" % "|".join(dirs), t, re.I if is_windows() else 0):
+            n = m.group(1).rstrip(".,")
+            if n and n not in SETTINGS_REF_SKIP and not n.startswith(".") and n not in names:
+                names.append(n)
+    return names
 
 
 def push_settings(cfg):
@@ -2249,13 +2829,66 @@ def tree_digests(root):
     return {str(p.relative_to(root)): file_digest(p) for p in root.rglob("*") if p.is_file()}
 
 
-def pull_settings(cfg, keep_backups=5):
+SETTINGS_BACKUPS = 10
+
+
+def settings_hold_file():
+    return ccshare_dir() / "settings-hold.json"
+
+
+def settings_held(cfg):
+    """「元に戻す」で戻した設定を、共有先の設定が変わるまで上書きしないための印。戻り値: 印 (無ければ None)"""
+    hold = load_json(settings_hold_file(), None)
+    if not isinstance(hold, dict):
+        return None
+    if hold.get("config") == config_hash(cfg):
+        return hold
+    settings_hold_file().unlink()  # 共有先の設定がその後に変わった: いつも通り反映する
+    return None
+
+
+def new_backup(reason):
+    root = ccshare_dir() / "backup"
+    b = root / datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    return b, {"at": now(), "reason": reason, "items": [], "created": []}
+
+
+def save_backup(backup, manifest, keep=SETTINGS_BACKUPS, protect=None):
+    """控えに何か入れたときだけ manifest.json を書き、古い控えを消す (protect は消さない)。"""
+    if not (manifest["items"] or manifest["created"]):
+        return False
+    backup.mkdir(parents=True, exist_ok=True)
+    save_json(backup / "manifest.json", manifest)
+    root = backup.parent
+    olds = sorted(p for p in root.iterdir() if p.is_dir() and p != protect)
+    for old in olds[:-keep]:
+        shutil.rmtree(old, ignore_errors=True)
+    return True
+
+
+def backup_item(backup, manifest, item):
+    """~/.claude/<item> を控えに写す。手元に無いものは、元に戻すときに消すものとして記録する。"""
+    d = claude_dir() / item
+    if d.exists():
+        b = backup / item
+        b.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(d, b) if d.is_dir() else shutil.copy2(d, b)
+        manifest["items"].append(item)
+    else:
+        manifest["created"].append(item)
+
+
+def pull_settings(cfg, keep_backups=SETTINGS_BACKUPS):
     st = store_path(cfg) / "config"
     if not st.is_dir():
         return
+    hold = settings_held(cfg)
+    if hold:
+        print("設定は {} に元に戻したままにしています (ほかのデバイスで設定が変わったら、また反映します)。".format(
+            hold.get("at", "")[:16].replace("T", " ")))
+        return
     dst = claude_dir()
-    backup_root = ccshare_dir() / "backup"
-    backup = backup_root / datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    backup, manifest = new_backup("pull")
     mapper = PathMapper(None)
     changed = []
     for item in config_items(cfg):
@@ -2274,10 +2907,7 @@ def pull_settings(cfg, keep_backups=5):
             # 手元にだけあるもの (新しく作ったスキル等) は消さないので、共有先の分が一致していれば変更なし
             if all(local.get(k) == v for k, v in incoming.items()):
                 continue
-        if d.exists():
-            b = backup / item
-            b.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(d, b) if d.is_dir() else shutil.copy2(d, b)
+        backup_item(backup, manifest, item)
         if item == "settings.json":
             save_json(d, new)
         elif s.is_dir():
@@ -2288,11 +2918,373 @@ def pull_settings(cfg, keep_backups=5):
         changed.append(item)
     if changed:
         print("設定を反映しました: {}".format(", ".join(changed)))
-    if backup.exists():
-        print("  以前の設定のバックアップ: {}".format(backup))
-        olds = sorted(p for p in backup_root.iterdir() if p.is_dir())
-        for old in olds[:-keep_backups]:
-            shutil.rmtree(old, ignore_errors=True)
+    if save_backup(backup, manifest, keep_backups):
+        print("  以前の設定の控え: {} (`/session-sync:restore` で元に戻せます)".format(backup))
+
+
+# ---------------------------------------------------------------- 設定を元に戻す
+# 取り込みで設定を書き換える前の控え (~/.ccshare/backup/<日時>/) と、MCP の設定を書き換える前の
+# ~/.claude.json の控え (~/.ccshare/backup-claude-json/<日時>.json) から戻す。戻す前の状態も控えに残すので、
+# 戻したこと自体もまた戻せる。
+
+def backup_time(name):
+    m = re.match(r"(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)", name)
+    return "{}-{}-{} {}:{}:{}".format(*m.groups()) if m else name
+
+
+def settings_backups():
+    """控えの一覧 (新しい順): [{"id", "kind": settings | mcp, "at", "reason", "items", "created", "path"}]"""
+    out = []
+    root = ccshare_dir() / "backup"
+    for d in sorted(root.iterdir()) if root.is_dir() else ():
+        if not d.is_dir():
+            continue
+        m = load_json(d / "manifest.json", None)
+        if not isinstance(m, dict):  # manifest.json が無い古い版の控え: 中身から項目を読む
+            m = {"reason": "pull", "items": sorted(p.name for p in d.iterdir()), "created": []}
+        out.append({"id": d.name, "kind": "settings", "at": backup_time(d.name), "reason": m.get("reason", "pull"),
+                    "items": list(m.get("items", [])), "created": list(m.get("created", [])), "path": str(d)})
+    root = ccshare_dir() / "backup-claude-json"
+    for f in sorted(root.glob("*.json")) if root.is_dir() else ():
+        data = load_json(f, None)
+        if not isinstance(data, dict):
+            continue
+        n = len(data.get("mcpServers") or {})
+        np = sum(1 for v in (data.get("projects") or {}).values() if isinstance(v, dict) and v.get("mcpServers"))
+        out.append({"id": "mcp-" + f.stem, "kind": "mcp", "at": backup_time(f.stem),
+                    "reason": "restore" if f.stem.endswith("-restore") else "pull",
+                    "items": ["MCP (全作業フォルダ共通 {} 件{})".format(n, ", 作業フォルダごと {} か所".format(np) if np else "")],
+                    "created": [], "path": str(f)})
+    out.sort(key=lambda b: b["id"].replace("mcp-", ""), reverse=True)
+    return out
+
+
+def find_backup(ident):
+    rows = settings_backups()
+    if not rows:
+        raise RuntimeError("元に戻せる控えがありません (取り込みで設定を書き換えたときに作られます)。")
+    if ident in (None, "", "latest"):
+        rows = [b for b in rows if b["reason"] != "restore"] or rows
+        return rows[0]
+    hits = [b for b in rows if b["id"] == ident] or [b for b in rows if b["id"].startswith(ident) or b["id"].replace("mcp-", "").startswith(ident)]
+    if len(hits) != 1:
+        raise RuntimeError("控え {} が{}。`/session-sync:restore list` で ID を確かめてください。".format(
+            ident, "見つかりません" if not hits else "複数あります"))
+    return hits[0]
+
+
+def restore_settings_backup(b):
+    """控えの項目で ~/.claude を書き戻す。戻す前の状態は新しい控えに残す。戻り値: 戻す前の控えのパス"""
+    src = Path(b["path"])
+    names = list(b["items"]) + list(b["created"])
+    before, manifest = new_backup("restore")
+    for item in names:
+        backup_item(before, manifest, item)
+    saved = save_backup(before, manifest, protect=src)
+    dst = claude_dir()
+    for item in names:
+        d = dst / item
+        if d.is_dir():
+            shutil.rmtree(d)
+        elif d.exists():
+            d.unlink()
+        s = src / item
+        if item in b["items"] and s.exists():
+            d.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(s, d) if s.is_dir() else shutil.copy2(s, d)
+    return before if saved else None
+
+
+def restore_mcp_backup(b):
+    """~/.claude.json の控えから MCP の設定 (全作業フォルダ共通と作業フォルダごと) だけを書き戻す。
+    ~/.claude.json のほかの値 (ログイン情報など) は今のまま。"""
+    old = load_json(Path(b["path"]), {})
+    p = claude_json_path()
+    fresh = load_claude_json() if p.exists() else {}
+    if p.exists():
+        d = ccshare_dir() / "backup-claude-json"
+        d.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p, d / (datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f") + "-restore.json"))
+    if old.get("mcpServers"):
+        fresh["mcpServers"] = old["mcpServers"]
+    else:
+        fresh.pop("mcpServers", None)
+    oldp = old.get("projects") or {}
+    for k, v in (fresh.get("projects") or {}).items():
+        if isinstance(v, dict):
+            was = oldp.get(k, {}).get("mcpServers") if isinstance(oldp.get(k), dict) else None
+            if was:
+                v["mcpServers"] = was
+            else:
+                v.pop("mcpServers", None)
+    for k, v in oldp.items():
+        if isinstance(v, dict) and v.get("mcpServers") and k not in (fresh.get("projects") or {}):
+            fresh.setdefault("projects", {})[k] = {"mcpServers": v["mcpServers"]}
+    write_text(p, json.dumps(fresh, ensure_ascii=False, indent=2) + "\n")
+
+
+def cmd_restore(args):
+    if args.target in (None, "list"):
+        rows = settings_backups()
+        if args.json:
+            hold = load_json(settings_hold_file(), None)
+            print_json({"backups": rows, "held": hold if isinstance(hold, dict) else None})
+            return
+        if not rows:
+            print("元に戻せる控えはまだありません。取り込みで設定や MCP の設定を書き換えるときに、前の状態を控えます。")
+            return
+        print("元に戻せる控え (新しい順。`/session-sync:restore <ID>` で戻します):")
+        for b in rows:
+            what = ", ".join(b["items"] + ["{} (取り込みで追加)".format(c) for c in b["created"]])
+            print("  {}  {}  {}  {}".format(b["id"], b["at"], "戻す前の状態" if b["reason"] == "restore" else "取り込みの前", what))
+        return
+    cfg = load_config()
+    b = find_backup(None if args.target == "latest" else args.target)
+    if b["kind"] == "mcp":
+        restore_mcp_backup(b)
+        print("MCP の設定を {} の状態に戻しました (Claude Code の次回起動から有効)。".format(b["at"]))
+        print("  次に送るとき、戻した MCP の設定がほかのデバイスにも送られます。")
+        return
+    try:
+        store_fetch(cfg)
+    except Exception as e:  # noqa: つながらなくても、手元の設定は戻せる
+        print("ccshare: 共有先を読めませんでした ({})。手元の設定だけ戻します。".format(e), file=sys.stderr)
+    before = restore_settings_backup(b)
+    print("設定を {} の状態に戻しました: {}".format(b["at"], ", ".join(b["items"] + b["created"])))
+    if before:
+        print("  戻す前の設定も控えました ({})。".format(before.name))
+    if args.share:
+        state = load_state()
+        if store_config_empty(cfg) or state.get("settings_base") == config_hash(cfg):
+            push_settings(cfg)
+            state["settings_base"] = config_hash(cfg)
+            save_state(state)
+            store_commit(cfg, "ccshare: restore settings from {}".format(device_id(cfg)))
+            print("  戻した設定を共有先にも送りました。ほかのデバイスは次の取り込みで、この設定になります。")
+            if settings_hold_file().exists():
+                settings_hold_file().unlink()
+            return
+        print("  共有先には送りませんでした: ほかのデバイスで設定が更新されています。")
+    save_json(settings_hold_file(), {"at": now(), "backup": b["id"], "config": config_hash(cfg)})
+    print("  このデバイスでは、ほかのデバイスで設定が変わるまで、共有先の設定で上書きしません。"
+          "ほかのデバイスにも広げるときは `/session-sync:restore {} --share` か `/session-sync:push` を使ってください。".format(b["id"]))
+
+
+# ---------------------------------------------------------------- デバイスの管理
+# 各デバイスは、共有先に送るたびに devices/<デバイス>.json に名前・OS・版・最後に送った時刻を書く
+# (取り込むだけのときは書かない: 共有先の引っ越しで、履歴が分かれないように)。古い版のデバイスは、
+# 作業フォルダの記録 (project.json)・送ったセッションの記録 (pushed/)・アプリの一覧 (desktop/) から拾う。
+
+DEVICE_REFRESH = 15 * 60
+DEVICE_IDLE_DAYS = 30
+
+
+def parse_time(s):
+    try:
+        return datetime.datetime.strptime(str(s)[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def age_seconds(s):
+    t = parse_time(s)
+    return (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds() if t else float("inf")
+
+
+def my_plugin_version():
+    try:
+        return load_json(plugin_root() / ".claude-plugin" / "plugin.json", {}).get("version")
+    except Exception:  # noqa
+        return None
+
+
+def device_file(cfg, name=None):
+    return store_path(cfg) / "devices" / (safe_key(name or device_id(cfg)) + ".json")
+
+
+def record_device(cfg, force=False):
+    """このデバイスの記録を共有先に書く。変わったとき・前に書いてから 15 分たったときだけ書き直す。戻り値: 書いたか"""
+    f = device_file(cfg)
+    old = load_json(f, {})
+    old = old if isinstance(old, dict) else {}
+    info = {"device": device_id(cfg), "os": os_name(), "version": my_plugin_version()}
+    if not force and all(old.get(k) == v for k, v in info.items()) and age_seconds(old.get("last")) < DEVICE_REFRESH:
+        return False
+    info["first"] = old.get("first") or now()
+    info["last"] = now()
+    save_json(f, info)
+    return True
+
+
+def known_devices(cfg):
+    """共有先に記録のあるデバイス: {safe名: {"device", "os", "version", "first", "last", "projects", "sessions"}}"""
+    st = store_path(cfg)
+    out = {}
+
+    def get(name, safe=None):
+        k = safe or safe_key(name)
+        return out.setdefault(k, {"device": name, "os": None, "version": None, "first": None, "last": None,
+                                  "projects": 0, "sessions": 0, "registered": False})
+
+    def seen(d, at):
+        if isinstance(at, str) and at and (not d["last"] or at[:19] > d["last"][:19]):
+            d["last"] = at
+
+    for f in sorted((st / "devices").glob("*.json")) if (st / "devices").is_dir() else ():
+        v = load_json(f, {})
+        if isinstance(v, dict):
+            d = get(str(v.get("device") or f.stem), f.stem)
+            d.update({k: v.get(k) for k in ("device", "os", "version", "first") if v.get(k)}, registered=True)
+            seen(d, v.get("last"))
+    for f in sorted((st / "desktop").glob("*.json")) if (st / "desktop").is_dir() else ():
+        v = load_json(f, {})
+        if isinstance(v, dict):
+            d = get(str(v.get("device") or f.stem), f.stem)
+            seen(d, v.get("at"))
+    pd = st / "projects"
+    for proj in sorted(pd.iterdir()) if pd.is_dir() else ():
+        info = load_json(proj / "project.json", {})
+        for name, v in ((info.get("devices") or {}).items() if isinstance(info, dict) else ()):
+            d = get(name)
+            d["projects"] += 1
+            if isinstance(v, dict) and v.get("os") and not d["os"]:
+                d["os"] = v["os"]
+        for f in sorted((proj / "pushed").glob("*.json")) if (proj / "pushed").is_dir() else ():
+            v = load_json(f, {})
+            if isinstance(v, dict):
+                d = get(f.stem, f.stem)
+                d["sessions"] += len(v)
+                for at in v.values():
+                    seen(d, at)
+    return out
+
+
+def device_rows(cfg):
+    me = safe_key(device_id(cfg))
+    rows = []
+    for k, d in known_devices(cfg).items():
+        a = age_seconds(d["last"])
+        rows.append(dict(d, id=k, me=k == me, idle=k != me and a > DEVICE_IDLE_DAYS * 86400,
+                         last_text=(d["last"] or "")[:16].replace("T", " ")))
+    rows.sort(key=lambda r: (not r["me"], -(parse_time(r["last"]).timestamp() if parse_time(r["last"]) else 0)))
+    return rows
+
+
+def device_paths(cfg, k):
+    """デバイス (safe名) の記録のファイル・フォルダ。セッションの中身は含まない。"""
+    st = store_path(cfg)
+    out = [st / "devices" / (k + ".json"), st / "desktop" / (k + ".json"),
+           st / "desktop" / "honored" / (k + ".json"), st / "desktop" / "requests" / k]
+    rq = st / "desktop" / "requests"
+    out += [d / (k + ".json") for d in (sorted(rq.iterdir()) if rq.is_dir() else ()) if d.is_dir()]
+    pd = st / "projects"
+    for proj in sorted(pd.iterdir()) if pd.is_dir() else ():
+        out += [proj / "sections" / (k + ".json"), proj / "pushed" / (k + ".json"), proj / "worktree" / k]
+    return [p for p in out if p.exists()]
+
+
+def project_jsons(cfg):
+    pd = store_path(cfg) / "projects"
+    return [p / "project.json" for p in (sorted(pd.iterdir()) if pd.is_dir() else ()) if (p / "project.json").is_file()]
+
+
+def find_device(cfg, name):
+    rows = device_rows(cfg)
+    hits = [r for r in rows if r["device"] == name or r["id"] == name] or \
+           [r for r in rows if r["device"].lower() == name.lower() or r["id"].lower() == safe_key(name).lower()]
+    if len(hits) != 1:
+        raise RuntimeError("デバイス {} が{}。`/session-sync:devices` で名前を確かめてください。".format(
+            name, "見つかりません" if not hits else "複数あります"))
+    return hits[0]
+
+
+def remove_device(cfg, name):
+    r = find_device(cfg, name)
+    if r["me"]:
+        raise RuntimeError("このデバイス自身は登録解除できません (名前を変えるときは `devices rename <新しい名前>`)。")
+    paths = device_paths(cfg, r["id"])
+    for p in paths:
+        shutil.rmtree(p) if p.is_dir() else p.unlink()
+    n = 0
+    for f in project_jsons(cfg):
+        info = load_json(f, {})
+        devs = info.get("devices") if isinstance(info, dict) else None
+        if isinstance(devs, dict):
+            drop = [d for d in devs if d == r["device"] or safe_key(d) == r["id"]]
+            for d in drop:
+                del devs[d]
+            if drop:
+                save_json(f, info)
+                n += 1
+    return r, len(paths) + n
+
+
+def rename_device(cfg, new):
+    new = (new or "").strip()
+    if not new or not re.match(r"^[\w.\-]+$", new):
+        raise RuntimeError("名前には英数字と . _ - が使えます。")
+    old = device_id(cfg)
+    if new == old:
+        return 0
+    ok, nk = safe_key(old), safe_key(new)
+    if nk in known_devices(cfg) and nk != ok:
+        raise RuntimeError("{} という名前のデバイスがもう共有先にあります。".format(new))
+    moved = 0
+    for p in device_paths(cfg, ok):
+        q = p.parent / (nk + p.suffix) if p.is_file() else p.parent / nk
+        if q.exists():
+            shutil.rmtree(q) if q.is_dir() else q.unlink()
+        p.rename(q)
+        if q.is_file() and q.parent.name in ("devices", "desktop"):
+            v = load_json(q, {})
+            if isinstance(v, dict) and "device" in v:
+                v["device"] = new
+                save_json(q, v)
+        moved += 1
+    for f in project_jsons(cfg):
+        info = load_json(f, {})
+        devs = info.get("devices") if isinstance(info, dict) else None
+        if isinstance(devs, dict) and old in devs:
+            devs[new] = devs.pop(old)
+            save_json(f, info)
+            moved += 1
+    cfg["device"] = new
+    save_config(cfg)
+    return moved
+
+
+def cmd_devices(args):
+    cfg = load_config()
+    store_fetch(cfg)
+    if args.action == "remove":
+        r, n = remove_device(cfg, args.name)
+        store_commit(cfg, "ccshare: remove device {} from {}".format(r["device"], device_id(cfg)))
+        print("{} を登録解除しました (記録 {} 件を共有先から削除)。共有したセッションはそのまま残ります。".format(r["device"], n))
+        print("  {} でまた同期すると、自動でまた登録されます。".format(r["device"]))
+        return
+    if args.action == "rename":
+        old = device_id(cfg)
+        rename_device(cfg, args.name)
+        record_device(cfg, force=True)
+        store_commit(cfg, "ccshare: rename device {} to {}".format(old, device_id(cfg)))
+        print("このデバイスの名前を {} から {} に変えました。".format(old, device_id(cfg)))
+        return
+    rows = device_rows(cfg)
+    if args.json:
+        print_json({"device": device_id(cfg), "idle_days": DEVICE_IDLE_DAYS, "devices": rows})
+        return
+    if not rows:
+        print("共有先にデバイスの記録はまだありません。")
+        return
+    print("共有先を使っているデバイス (最後に送った時刻は UTC):")
+    for r in rows:
+        bits = [r["os"] or "OS 不明", "v" + r["version"] if r["version"] else "",
+                "作業フォルダ {}".format(r["projects"]) if r["projects"] else "",
+                "送ったセッション {}".format(r["sessions"]) if r["sessions"] else ""]
+        print("  {}{}  最後に送った時刻 {}  ({}){}".format(
+            "* " if r["me"] else "  ", r["device"], r["last_text"] or "不明", ", ".join(b for b in bits if b),
+            "  ← {} 日以上使っていません".format(DEVICE_IDLE_DAYS) if r["idle"] else ""))
+    print("* はこのデバイス。使わなくなったデバイスは `/session-sync:devices remove <名前>` で登録解除できます。")
 
 
 def pull_sessions(cfg, state, key, root, skip=()):
@@ -2447,7 +3439,7 @@ def git_env_args(args):
     return out
 
 
-STORE_DATA = ("config", "projects", "desktop", "ccshare.json", "mcp.json", ENC_DIR)
+STORE_DATA = ("config", "projects", "desktop", "devices", "ccshare.json", "mcp.json", "plugins.json", ENC_DIR)
 
 
 def cmd_init(args):
@@ -2715,7 +3707,7 @@ def cmd_push(args):
             print("設定を送信しました。")
         else:
             print("設定は送信しませんでした: 別のデバイスで更新されています。先に pull してください。")
-        print("\n".join(sync_user_mcp(cfg, state, push=True)))
+        print("\n".join(sync_user_mcp(cfg, state, push=True) + sync_plugins(cfg, push=True)))
     for key, root in target_projects(cfg, args):
         link_project(cfg, root, key, quiet=True)
         print("\n".join(push_project(cfg, state, key, root)))
@@ -2730,7 +3722,7 @@ def cmd_pull(args):
     if not args.no_settings:
         pull_settings(cfg)
         state["settings_base"] = config_hash(cfg)
-        print("\n".join(sync_user_mcp(cfg, state, push=False)))
+        print("\n".join(sync_user_mcp(cfg, state, push=False) + sync_plugins(cfg, push=False)))
     for key, root in target_projects(cfg, args):
         lines, _n = pull_project(cfg, state, key, root)
         print("\n".join(lines))
@@ -2827,7 +3819,9 @@ def cmd_status(args):
 
 
 ITEM_DESC = {"plans": "プランモードのプラン", "file-history": "編集前のスナップショット (チェックポイントの復元)",
-             "mcp": "MCP サーバの設定 (秘密の値は送らない)"}
+             "mcp": "MCP サーバの設定 (秘密の値は送らない)",
+             "plugins": "入れているプラグインとマーケットプレイス (ほかの PC にも同じものを入れる)",
+             "worktree": "作業中のファイル (コミット前の変更・git の無いフォルダのファイル)"}
 
 
 def set_item(cfg, opts, name, on):
@@ -2867,6 +3861,9 @@ def cmd_items(args):
         store_commit(cfg, "ccshare: items {} {} from {}".format(args.action, args.name, device_id(cfg)))
     extra = opts.get("extra_items", [])
     print("既定: " + ", ".join(CONFIG_ITEMS))
+    refs = [i for i in settings_refs(cfg) if i not in CONFIG_ITEMS and i not in extra]
+    if refs:
+        print("settings.json から使っているので共有: " + ", ".join(refs))
     print("追加: " + (", ".join(extra) or "(なし)"))
     rest = [i for i in OPTIONAL_ITEMS if i not in extra]
     if rest:
@@ -2880,6 +3877,8 @@ def remove_linked_data(cfg, name):
     st = store_path(cfg)
     if name == "mcp":
         targets = [st / "mcp.json"] + list((st / "projects").glob("*/mcp.json"))
+    elif name == "plugins":
+        targets = [st / "plugins.json"]
     else:
         targets = list((st / "projects").glob("*/" + name))
     for t in targets:
@@ -2899,11 +3898,10 @@ def resolve_project(cfg, target):
     key, root = find_project(cfg, path)
     if key:
         return key, root
-    key = default_project_key(path)
+    key, root = project_identity(cfg, path)
     if not key:
-        sys.exit("ccshare: git リポジトリの外です。作業フォルダのパスかキーを指定してください。")
-    top = run(["git", "rev-parse", "--show-toplevel"], cwd=path or os.getcwd(), check=False).stdout.strip()
-    return key, str(Path(top).resolve())
+        sys.exit("ccshare: ホームフォルダ (またはそれより上) は作業フォルダにできません。作業フォルダのパスかキーを指定してください。")
+    return key, root
 
 
 def resolve_session(cfg, key, root, target):
@@ -3130,11 +4128,11 @@ def local_projects(cfg):
             continue
         key, root = find_project(cfg, cwd)
         if not key:
-            top = run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, check=False).stdout.strip()
-            root = str(Path(top or cwd).resolve())
-            if root not in seen:
-                seen[root] = (git_remote_key(root) if top else None) or Path(root).name
-            key = seen[root]
+            if cwd not in seen:
+                seen[cwd] = project_identity(cfg, cwd)
+            key, root = seen[cwd]
+            if not key:
+                continue  # ホームなど、作業フォルダにできないフォルダ
         e = out.setdefault(key, {"key": key, "root": root, "count": 0})
         e["count"] += len(files)
     return out
@@ -3378,7 +4376,8 @@ def choices_state(cfg):
     extra = opts.get("extra_items", [])
     items = [{"name": n, "on": on, "desc": ITEM_DESC[n]} for n, on in linked_items(cfg).items()]
     items += [{"name": n, "on": n in extra, "desc": "~/.claude/" + n} for n in dict.fromkeys(OPTIONAL_ITEMS + extra)]
-    return {"device": cfg.get("device"), "always_shared": CONFIG_ITEMS, "items": items, "projects": project_list(cfg)}
+    refs = [i for i in settings_refs(cfg) if i not in CONFIG_ITEMS and i not in extra]
+    return {"device": cfg.get("device"), "always_shared": CONFIG_ITEMS + refs, "items": items, "projects": project_list(cfg)}
 
 
 def apply_changes(cfg, body):
@@ -3509,6 +4508,8 @@ def apply_changes(cfg, body):
             for key, root in to_push.items():
                 msgs.extend(push_project(cfg, state, key, root))
             save_state(state)
+        if (body.get("items") or {}).get("plugins"):
+            msgs.extend(push_plugins(cfg))  # オンにしたら、このデバイスのプラグインをすぐ送る
         store_commit(cfg, "ccshare: settings from {}".format(device_id(cfg)))
     return msgs
 
@@ -3556,9 +4557,7 @@ def cmd_shared(args):
     key, root = find_project(cfg, path)
     linked = bool(root)
     if not key and Path(path).is_dir():
-        key = default_project_key(path)
-        if key:  # 帯から共有を始めるときにリンクするフォルダ (git の一番上)
-            root = run(["git", "rev-parse", "--show-toplevel"], cwd=path, check=False).stdout.strip() or None
+        key, root = project_identity(cfg, path)  # 帯から共有を始めるときにリンクするフォルダ (git の一番上など)
     out = {"setup": True, "key": key, "linked": linked, "root": root, "auto": bool(cfg.get("auto"))}
     if not key:
         out.update(mode="none", on=False, stored=False)
@@ -3701,6 +4700,19 @@ def cmd_open(args):
         store_fetch(cfg)
         for m in pull_one(cfg, args.project, target, args.root):
             print(m)
+        if args.take_files:
+            root = cfg.get("projects", {}).get(args.project)
+            src = last_pushers(cfg, args.project).get(target, (None, None))[0]
+            snaps = worktree_snapshots(cfg, args.project)
+            dev = next((d for d in snaps if safe_key(d) == src), None) if src else None
+            if root and dev:
+                state = load_state()
+                try:
+                    for m in take_worktree(cfg, state, args.project, root, dev):
+                        print(m)
+                except RuntimeError as e:
+                    print("作業中のファイルは引き継ぎませんでした: {}".format(e))
+                save_state(state)
     if not target:
         # 省略時はこの作業フォルダで最後に更新したセッション
         key, root = find_project(cfg, os.getcwd()) if cfg else (None, None)
@@ -3918,6 +4930,299 @@ def run_claude(claude, args, timeout=300, cwd=None):
             except ValueError:
                 pass
     return r.returncode, result, plain_output((r.stdout or "") + "\n" + (r.stderr or ""))
+
+
+# ---------------------------------------------------------------- プラグインの共有 (items add plugins)
+# このデバイスに入れたプラグイン (user スコープ) と、その入手元のマーケットプレイスを共有先の plugins.json に置き、
+# ほかのデバイスでは公式の `claude plugin marketplace add` と `claude plugin install` で同じものを入れる。
+# 有効・無効の切り替えは settings.json の enabledPlugins として、設定と一緒に共有している。
+# project スコープのものは作業フォルダの .claude/settings.json (git で共有) に、local スコープのものはそのデバイスだけに
+# 書かれるので扱わない。追加と削除はプラグインごとの 3-way (前回の同期の状態は ~/.ccshare/plugins-state.json)。
+
+SELF_PLUGINS = ("session-sync", "session-share")
+PLUGIN_NOTE = "plugins-note.json"
+
+
+def plugins_store_file(cfg):
+    return store_path(cfg) / "plugins.json"
+
+
+def plugins_state():
+    return load_json(ccshare_dir() / "plugins-state.json", {})
+
+
+def save_plugins_state(s):
+    save_json(ccshare_dir() / "plugins-state.json", s)
+
+
+def source_id(src):
+    """同じマーケットプレイスかを比べるための文字列 (デバイスごとの名前やパスの書き方によらない)。src は共有先の表記"""
+    src = src if isinstance(src, dict) else {}
+    kind = src.get("source")
+    if kind == "github" and src.get("repo"):
+        return "git:github.com/" + str(src["repo"]).strip("/").lower()
+    if kind in ("git", "url") and src.get("url"):
+        u = str(src["url"])
+        return ("git:" if kind == "git" or u.endswith(".git") else "url:") + (
+            normalize_remote(u) if kind == "git" else u.strip().rstrip("/").lower())
+    if kind in ("directory", "file") and src.get("path"):
+        return kind + ":" + str(src["path"]).replace("\\", "/").rstrip("/").lower()
+    return json.dumps(src, sort_keys=True)
+
+
+def local_plugins():
+    """(このデバイスの user スコープのプラグイン {ID: 版}, マーケットプレイス {名前: 共有先の表記の入手元})"""
+    pdir = claude_dir() / "plugins"
+    installed = load_json(pdir / "installed_plugins.json", {}).get("plugins") or {}
+    known = load_json(pdir / "known_marketplaces.json", {}) or {}
+    mapper = PathMapper(None)
+    mkts = {k: mapper.walk(v.get("source") or {}, mapper.to_store) for k, v in known.items() if isinstance(v, dict)}
+    plugins = {}
+    for pid, entries in installed.items():
+        name, _, mkt = pid.partition("@")
+        if not mkt or name in SELF_PLUGINS:
+            continue
+        for e in entries if isinstance(entries, list) else [entries]:
+            if isinstance(e, dict) and (e.get("scope") or "user") == "user":
+                plugins[pid] = e.get("version")
+    return plugins, mkts
+
+
+def to_store_ids(local, mkts, stored_mkts):
+    """手元の ID -> 共有先の ID。同じ入手元のマーケットプレイスを別の名前で登録したデバイスがあるので、入手元で突き合わせる。"""
+    by_src = {}
+    for k, src in stored_mkts.items():
+        by_src.setdefault(source_id(src), k)
+    out = {}
+    for pid in local:
+        name, _, mkt = pid.partition("@")
+        sk = mkt if mkt in stored_mkts and source_id(stored_mkts[mkt]) == source_id(mkts.get(mkt)) else None
+        sk = sk or (by_src.get(source_id(mkts[mkt])) if mkt in mkts else None) or mkt
+        out["{}@{}".format(name, sk)] = pid
+    return out
+
+
+def push_plugins(cfg):
+    """手元のプラグインを共有先の plugins.json に送る。戻り値: 表示用の行"""
+    sf = plugins_store_file(cfg)
+    data = load_json(sf, {})
+    stored, stored_mkts = dict(data.get("plugins") or {}), dict(data.get("marketplaces") or {})
+    local, mkts = local_plugins()
+    ids = to_store_ids(local, mkts, stored_mkts)
+    with store_lock(wait=30, name="plugins.lock") as got:
+        if not got:
+            return ["プラグイン: ほかの処理が終わらないので、今回は送りませんでした (次に送ります)。"]
+        state = plugins_state()
+        base = state.setdefault("base", {})
+        added, removed = [], []
+        for sid in sorted(set(ids) | set(stored)):
+            L, S, B = sid in ids, sid in stored, base.get(sid)
+            if L and S:
+                base[sid] = True
+            elif L and not B:
+                lid = ids[sid]
+                mk = sid.partition("@")[2]
+                stored[sid] = {"version": local[lid]}
+                if mk not in stored_mkts and lid.partition("@")[2] in mkts:
+                    stored_mkts[mk] = mkts[lid.partition("@")[2]]
+                base[sid] = True
+                added.append(sid)
+            elif S and not L and B:
+                del stored[sid]  # このデバイスで外した
+                base.pop(sid, None)
+                removed.append(sid)
+        save_plugins_state(state)
+    used = {sid.partition("@")[2] for sid in stored}
+    stored_mkts = {k: v for k, v in stored_mkts.items() if k in used}
+    out = {"plugins": stored, "marketplaces": stored_mkts}
+    if out != {"plugins": data.get("plugins") or {}, "marketplaces": data.get("marketplaces") or {}}:
+        save_json(sf, out)
+    lines = []
+    if added:
+        lines.append("プラグイン: {} を共有しました".format(", ".join(added)))
+    if removed:
+        lines.append("プラグイン: {} を共有から外しました (このデバイスで外したため)".format(", ".join(removed)))
+    return lines
+
+
+def marketplace_spec(src):
+    """claude plugin marketplace add に渡す引数 (手元の表記) か None"""
+    mapper = PathMapper(None)
+    src = mapper.walk(src or {}, mapper.to_local)
+    kind = src.get("source")
+    ref = "#" + src["ref"] if src.get("ref") else ""
+    if kind == "github" and src.get("repo"):
+        args = [src["repo"] + ref]
+    elif kind in ("git", "url") and src.get("url"):
+        args = [src["url"] + (ref if kind == "git" else "")]
+    elif kind in ("directory", "file") and src.get("path"):
+        if not Path(src["path"]).exists():
+            return None
+        args = [src["path"]]
+    else:
+        return None
+    if src.get("sparsePaths"):
+        args += ["--sparse"] + list(src["sparsePaths"])
+    return args
+
+
+def plugin_plan(cfg):
+    """共有先と手元を比べて、入れるもの・外すもの。(install [(共有先 ID, 入手元)], remove [手元の ID], ids, base を持つ state)"""
+    data = load_json(plugins_store_file(cfg), {})
+    stored, stored_mkts = data.get("plugins") or {}, data.get("marketplaces") or {}
+    local, mkts = local_plugins()
+    ids = to_store_ids(local, mkts, stored_mkts)
+    state = plugins_state()
+    base = state.setdefault("base", {})
+    install, remove = [], []
+    for sid in sorted(set(ids) | set(stored)):
+        L, S, B = sid in ids, sid in stored, base.get(sid)
+        if L and S:
+            base[sid] = True
+        elif S and not L and not B:
+            install.append((sid, stored_mkts.get(sid.partition("@")[2])))
+        elif L and not S and B:
+            remove.append((sid, ids[sid]))  # ほかのデバイスで外した
+    return install, remove, state
+
+
+def local_marketplace_for(src, key):
+    """入手元が同じ、手元のマーケットプレイスの名前"""
+    _p, mkts = local_plugins()
+    if key in mkts and (src is None or source_id(mkts[key]) == source_id(src)):
+        return key
+    if src is not None:
+        for k, v in mkts.items():
+            if source_id(v) == source_id(src):
+                return k
+    return None
+
+
+def pull_plugins(cfg):
+    """共有先のプラグインをこのデバイスに入れる (ほかのデバイスで外したものは外す)。戻り値: (入れた・外した ID, 表示用の行)"""
+    with store_lock(wait=0, name="plugins.lock") as got:
+        if not got:
+            return [], []
+        install, remove, state = plugin_plan(cfg)
+        base = state["base"]
+        if not install and not remove:
+            save_plugins_state(state)
+            return [], []
+        claude = claude_command()
+        if not claude:
+            lines = ["プラグイン: claude コマンドが見つからないので、ほかのデバイスのプラグインを入れられませんでした。"
+                     "ターミナル (Windows は PowerShell) で次を実行してください:"]
+            for sid, src in install:
+                name, _, mk = sid.partition("@")
+                local_mk = local_marketplace_for(src, mk)
+                spec = marketplace_spec(src)
+                if spec and not local_mk:
+                    lines.append("  claude plugin marketplace add " + " ".join(spec))
+                lines.append("  claude plugin install {}@{} --scope user".format(name, local_mk or mk))
+            return [], lines
+        done, lines = [], []
+        for sid, src in install:
+            name, _, mk = sid.partition("@")
+            local_mk = local_marketplace_for(src, mk)
+            if not local_mk:
+                spec = marketplace_spec(src)
+                if not spec:
+                    lines.append("プラグイン: {} の入手元 ({}) をこのデバイスで使えないので入れませんでした".format(
+                        sid, json.dumps(src or {}, ensure_ascii=False)))
+                    continue
+                code, res, out = run_claude(claude, ["plugin", "marketplace", "add"] + spec + ["--json"])
+                local_mk = local_marketplace_for(src, mk) or ((res or {}).get("marketplace") if code == 0 else None)
+                if not local_mk:
+                    lines.append("プラグイン: マーケットプレイス {} を追加できませんでした: {}".format(
+                        " ".join(spec), (res or {}).get("message") or out.strip()[-300:]))
+                    continue
+            lid = "{}@{}".format(name, local_mk)
+            code, res, out = run_claude(claude, ["plugin", "install", lid, "--scope", "user", "--json"])
+            if code == 0 and (not res or res.get("outcome") in (None, "ok")):
+                base[sid] = True
+                done.append(lid)
+            else:
+                lines.append("プラグイン: {} を入れられませんでした: {}".format(
+                    lid, (res or {}).get("message") or out.strip()[-300:]))
+        removed = []
+        for sid, lid in remove:
+            code, res, out = run_claude(claude, ["plugin", "uninstall", lid, "--scope", "user", "--json"])
+            if code == 0 and (not res or res.get("outcome") in (None, "ok")):
+                removed.append(lid)
+                base.pop(sid, None)
+            else:
+                lines.append("プラグイン: {} を外せませんでした: {}".format(lid, (res or {}).get("message") or out.strip()[-300:]))
+        save_plugins_state(state)
+    if done:
+        lines.insert(0, "プラグイン: ほかのデバイスで入れた {} を入れました。/reload-plugins と打つか、開き直すと使えます。".format(", ".join(done)))
+    if removed:
+        lines.insert(0, "プラグイン: ほかのデバイスで外した {} を外しました。".format(", ".join(removed)))
+    return done + removed, lines
+
+
+def sync_plugins(cfg, push):
+    """設定と一緒に呼ぶ。items add plugins でオンにしたときだけ。戻り値: 表示用の行"""
+    if not linked_items(cfg).get("plugins"):
+        return []
+    try:
+        return push_plugins(cfg) if push else pull_plugins(cfg)[1]
+    except (RuntimeError, OSError) as e:
+        return ["プラグイン: {}".format(e)]
+
+
+def start_plugin_pull(cfg):
+    """起動時のフック用: 入れるものがあれば、時間がかかるのでバックグラウンドで入れる (結果は次の起動時に知らせる)。"""
+    if not linked_items(cfg).get("plugins"):
+        return
+    install, remove, _s = plugin_plan(cfg)
+    if not install and not remove:
+        return
+    log = ccshare_dir() / "plugins.log"
+    cmd = [sys.executable, str(Path(__file__).resolve()), "plugins", "pull", "--note"]
+    with open(log, "a", encoding="utf-8") as f:
+        kw = {"creationflags": 0x08000000 | 0x00000200} if is_windows() else {"start_new_session": True}
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=f, env=desktop_env(), **kw)
+
+
+def take_plugin_note():
+    """バックグラウンドで入れた結果 (1 回だけ知らせる)"""
+    p = ccshare_dir() / PLUGIN_NOTE
+    note = load_json(p, None)
+    if note:
+        try:
+            p.unlink()
+        except OSError:
+            pass
+    return note
+
+
+def cmd_plugins(args):
+    """共有しているプラグインの一覧 / 今すぐ送る・入れる。"""
+    cfg = load_config()
+    store_fetch(cfg)
+    if args.action in ("push", "pull") and not linked_items(cfg).get("plugins"):
+        raise RuntimeError("プラグインは共有していません。/session-sync:items add plugins か設定画面でオンにしてください。")
+    if args.action == "push":
+        print("\n".join(push_plugins(cfg)) or "プラグイン: 送るものはありません。")
+        store_commit(cfg, "ccshare: plugins from {}".format(device_id(cfg)))
+        return
+    if args.action == "pull":
+        done, lines = pull_plugins(cfg)
+        print("\n".join(lines) or "プラグイン: 入れるものはありません。")
+        if args.note and lines:
+            save_json(ccshare_dir() / PLUGIN_NOTE, {"at": now(), "changed": done, "lines": lines})
+        return
+    data = load_json(plugins_store_file(cfg), {})
+    local, mkts = local_plugins()
+    ids = to_store_ids(local, mkts, data.get("marketplaces") or {})
+    print("プラグインの共有: {}".format("オン" if linked_items(cfg).get("plugins") else "オフ (/session-sync:items add plugins でオン)"))
+    for sid in sorted(set(ids) | set(data.get("plugins") or {})):
+        where = "両方" if sid in ids and sid in (data.get("plugins") or {}) else ("このデバイスだけ" if sid in ids else "共有先だけ")
+        print("  {}  ({})".format(sid, where))
+    install, remove, _s = plugin_plan(cfg)
+    if linked_items(cfg).get("plugins") and (install or remove):
+        print("次の取り込みで入れる: {} / 外す: {}".format(", ".join(s for s, _ in install) or "なし",
+                                                       ", ".join(l for _, l in remove) or "なし"))
 
 
 def cmd_update(args):
@@ -4159,7 +5464,7 @@ def cmd_encrypt(args):
         encrypt_off(cfg)
 
 
-PLAIN_DATA = ("config", "projects", "desktop", "ccshare.json", "mcp.json")
+PLAIN_DATA = ("config", "projects", "desktop", "devices", "ccshare.json", "mcp.json", "plugins.json")
 
 
 def encrypt_on(cfg, args):
@@ -4306,7 +5611,15 @@ def cmd_recent(args):
     apps = desktop_lists(cfg, args.apps_limit)
     in_apps = {(x["key"], x["id"]) for a in apps for x in a["sessions"]}
     rows = [r for r in recent_sessions(cfg, args.limit + len(in_apps)) if (r["key"], r["id"]) not in in_apps][: args.limit]
-    print_json({"device": device_id(cfg), "apps": apps, "sessions": rows})
+    state = load_state()
+    wt = []
+    for key, root in sorted(cfg.get("projects", {}).items()):
+        if project_excluded(cfg, key):
+            continue
+        for i in worktree_pending(cfg, state, key):
+            wt.append({"key": key, "root": root, "device": i.get("device"), "time": i.get("time"),
+                       "summary": worktree_summary(i), "branch": i.get("branch")})
+    print_json({"device": device_id(cfg), "apps": apps, "sessions": rows, "worktree": wt})
 
 
 # ---------------------------------------------------------------- デスクトップアプリの一覧を、ほかの PC に見せる
@@ -4355,9 +5668,10 @@ def desktop_key(cfg, cwd, cache):
     if cwd not in cache:
         key, _root = find_project(cfg, cwd)
         if not key and Path(cwd).is_dir():
-            # git の remote が無いフォルダは、ほかのデバイスで同じ作業フォルダにならないので出さない
-            top = run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, check=False).stdout.strip()
-            key = git_remote_key(top) if top else None
+            top = git_top(cwd)
+            # remote の無い git は、ほかのデバイスで同じ作業フォルダにならないので出さない。
+            # git の無いフォルダは、ホームからの相対位置で同じ作業フォルダになる (folder/...)
+            key = git_remote_key(top) if top else project_identity(cfg, cwd)[0]
         cache[cwd] = key
     return cache[cwd]
 
@@ -4477,7 +5791,7 @@ def honor_requests(cfg):
         r = mine.get(sid)
         if not r or desktop_key(cfg, r["cwd"], cache) != key or project_excluded(cfg, key) or sid in excluded_sessions(cfg, key):
             continue  # このデバイスのアプリに無い (ほかのデバイスのもの)、または共有しないことにしたもの
-        root = cfg.get("projects", {}).get(key) or run(["git", "rev-parse", "--show-toplevel"], cwd=r["cwd"], check=False).stdout.strip()
+        root = cfg.get("projects", {}).get(key) or (project_identity(cfg, r["cwd"])[1] if Path(r["cwd"]).is_dir() else None)
         if not root:
             continue
         body["sessions"].append({"key": key, "id": sid, "share": True})
@@ -4593,12 +5907,22 @@ def cmd_hook(args):
             pull_settings(cfg)
             state["settings_base"] = config_hash(cfg)
             print("\n".join(sync_user_mcp(cfg, state, push=False)))
+            msgs = []
+            note = take_plugin_note()
+            if note and note.get("changed"):
+                msgs.append("session-sync: " + note["lines"][0])
+            try:
+                start_plugin_pull(cfg)  # 時間がかかるのでバックグラウンドで
+            except Exception as e:  # noqa
+                print("ccshare: プラグイン: {}".format(e))
             lines, n = pull_project(cfg, state, key, root, skip={sid})
             save_state(state)
             print("\n".join(lines))
-            msgs = []
             if n:
                 msgs.append("session-sync: 他のデバイスのセッション・メモリを {} 件取り込みました (/session-sync:list で一覧)。".format(n))
+            note = worktree_notice(cfg, state, key)
+            if note:
+                msgs.append("session-sync: " + note)
             warns = start_warnings(cfg, key, root, sid, data.get("transcript_path"))
             if warns:
                 # 利用者に見せる (systemMessage) と同時に、Claude にも伝える
@@ -4613,7 +5937,8 @@ def cmd_hook(args):
                     print("ccshare: ほかの送信が終わらないので、今回は送りませんでした (次に送ります)。", file=sys.stderr)
                     return
                 state = load_state()
-                print("\n".join(sync_user_mcp(cfg, state, push=True) + push_project(cfg, state, key, root)))
+                print("\n".join(sync_user_mcp(cfg, state, push=True) + sync_plugins(cfg, push=True)
+                                + push_project(cfg, state, key, root)))
                 save_state(state)
                 store_commit(cfg, "ccshare: auto push from {} at {}".format(device_id(cfg), now()))
     except BaseException as e:  # noqa
@@ -5350,7 +6675,7 @@ def main():
     sp.add_parser("status").set_defaults(fn=cmd_status)
     a = sp.add_parser("items", help="共有する設定項目の確認・追加・削除")
     a.add_argument("action", nargs="?", choices=["list", "add", "remove"], default="list")
-    a.add_argument("name", nargs="?", help="~/.claude 直下の名前 (例: rules) か plans / file-history / mcp")
+    a.add_argument("name", nargs="?", help="~/.claude 直下の名前 (例: rules) か plans / file-history / mcp / plugins")
     a.set_defaults(fn=cmd_items)
     for name in ("exclude", "include"):
         a = sp.add_parser(name, help="作業フォルダ・セッションを同期から外す" if name == "exclude" else "除外を取り消す")
@@ -5399,6 +6724,8 @@ def main():
     a.add_argument("--pull", action="store_true", help="共有先から取り込んでから開く (--project も指定する)")
     a.add_argument("--project", help="--pull のときの作業フォルダのキー")
     a.add_argument("--root", help="--pull で、まだ取り込み先が無いときのフォルダ (既定: 候補のフォルダ)")
+    a.add_argument("--take-files", action="store_true",
+                   help="--pull で、そのセッションを送ったデバイスの作業中のファイルも引き継ぐ (手元に変更が無いときだけ)")
     a.add_argument("--timeout", type=int, default=90, help=argparse.SUPPRESS)
     a.set_defaults(fn=cmd_open)
     a = sp.add_parser("active", help="ほかのデバイスで開いているセッションの一覧")
@@ -5422,6 +6749,13 @@ def main():
     a.add_argument("--limit", type=int, default=20)
     a.add_argument("--json", action="store_true", help="結果を JSON で出す (設定画面用)")
     a.set_defaults(fn=cmd_compare)
+    a = sp.add_parser("worktree", help="作業中のファイル (コミット前の変更) をほかのデバイスに渡す / 受け取る")
+    a.add_argument("action", nargs="?", choices=["status", "send", "take", "clear"], default="status")
+    a.add_argument("--project", help="作業フォルダのパスかキー (既定: 今のフォルダ)")
+    a.add_argument("--from", dest="device", help="受け取る元のデバイス (既定: いちばん新しいもの)")
+    a.add_argument("--force", action="store_true", help="手元のコミット前の変更を git stash で退避してから受け取る")
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(fn=cmd_worktree)
     a = sp.add_parser("update", help="プラグインの新しい版を確かめる / 更新する (claude plugin update)")
     a.add_argument("--check", action="store_true", help="確かめるだけ (12 時間以内に確かめていれば、その結果を使う)")
     a.add_argument("--force", action="store_true", help="前の結果を使わずに確かめ直す")
@@ -5439,6 +6773,20 @@ def main():
     a.add_argument("--show", action="store_true", help=argparse.SUPPRESS)
     a.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     a.set_defaults(fn=cmd_encrypt)
+    a = sp.add_parser("restore", help="取り込みで書き換えた設定を元に戻す (list / <ID> / latest)")
+    a.add_argument("target", nargs="?", help="list (既定) / 控えの ID / latest (最後の取り込みの前)")
+    a.add_argument("--share", action="store_true", help="戻した設定を共有先にも送り、ほかのデバイスもこの設定にする")
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(fn=cmd_restore)
+    a = sp.add_parser("devices", help="共有先を使っているデバイスの一覧・登録解除・名前の変更")
+    a.add_argument("action", nargs="?", choices=["list", "remove", "rename"], default="list")
+    a.add_argument("name", nargs="?", help="remove: 登録解除するデバイス / rename: このデバイスの新しい名前")
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(fn=cmd_devices)
+    a = sp.add_parser("plugins", help="共有しているプラグインの一覧 / 今すぐ送る (push)・入れる (pull)")
+    a.add_argument("action", nargs="?", choices=["list", "push", "pull"], default="list")
+    a.add_argument("--note", action="store_true", help=argparse.SUPPRESS)
+    a.set_defaults(fn=cmd_plugins)
     a = sp.add_parser("auto", help="起動時 pull / 終了時 push の自動化 (このデバイス)")
     a.add_argument("state", nargs="?", choices=["on", "off"])
     a.add_argument("--turns", choices=["on", "off"], help="Claude が答えるたびにも送るか (既定: on)")
