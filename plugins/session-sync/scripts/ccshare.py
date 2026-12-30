@@ -62,8 +62,9 @@ OPTIONAL_ITEMS = ["rules"]
 #   plans:        プランモードで作ったプラン (~/.claude/plans/<slug>.md)。セッションと一緒に送る
 #   file-history: 編集前のスナップショット (~/.claude/file-history/<セッションID>/)。別デバイスでもチェックポイントを戻せる
 #   mcp:          ~/.claude.json の MCP サーバ設定 (user / local スコープ)。環境変数・ヘッダの値などの秘密は送らない
+#   plugins:      入れているプラグイン (user スコープ) とマーケットプレイス。ほかのデバイスにも同じものを入れる
 #   worktree:     作業フォルダのコミット前の変更 (git の無いフォルダはファイルそのもの)。受け取りは worktree take
-LINKED_ITEMS = {"plans": True, "file-history": False, "mcp": False, "worktree": False}
+LINKED_ITEMS = {"plans": True, "file-history": False, "mcp": False, "plugins": False, "worktree": False}
 # 認証情報や端末固有のデータなので共有しない
 NEVER_ITEMS = [".credentials.json", "settings.local.json", "projects", "sessions", "session-env",
                "shell-snapshots", "statsig", "todos", "ide", "file-history", "backups", "plugins"]
@@ -2700,7 +2701,38 @@ def store_options(cfg):
 
 
 def config_items(cfg):
-    return CONFIG_ITEMS + [i for i in store_options(cfg).get("extra_items", []) if i not in CONFIG_ITEMS]
+    items = CONFIG_ITEMS + [i for i in store_options(cfg).get("extra_items", []) if i not in CONFIG_ITEMS]
+    return items + [i for i in settings_refs(cfg) if i not in items]
+
+
+# settings.json から ~/.claude の中のファイルを呼んでいるもの (ステータスラインのスクリプトなど)。
+# 設定だけ届いてスクリプトが無いと動かないので、設定と一緒に共有する
+SETTINGS_REF_SKIP = set(NEVER_ITEMS) | {"settings.json", ".claude.json", "plugins", "projects", "local"}
+
+
+def settings_refs(cfg):
+    """settings.json (手元と共有先) が参照している ~/.claude 直下のファイル・フォルダの名前"""
+    st = store_path(cfg) / "config"
+    texts = []
+    for p in [claude_dir() / "settings.json", st / "settings.json"] + sorted(st.glob("settings.*.json")):
+        try:
+            texts.append(json.dumps(load_json(p, {}), ensure_ascii=False).replace("\\\\", "/"))
+        except (OSError, ValueError):
+            pass
+    homes = {"~", "$HOME", "${HOME}", "%USERPROFILE%", "$env:USERPROFILE", PH_HOME}
+    for h in (home_dir(), Path(os.path.realpath(home_dir()))):
+        homes.add(str(h).replace("\\", "/"))
+    alts = "|".join(re.escape(h) for h in sorted(homes, key=len, reverse=True))
+    dirs = [r"(?:%s)/\.claude" % alts]
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        dirs.append(re.escape(str(claude_dir()).replace("\\", "/")))
+    names = []
+    for t in texts:
+        for m in re.finditer(r"(?:%s)/([^/\\\s\"'`;|&<>()*?]+)" % "|".join(dirs), t, re.I if is_windows() else 0):
+            n = m.group(1).rstrip(".,")
+            if n and n not in SETTINGS_REF_SKIP and not n.startswith(".") and n not in names:
+                names.append(n)
+    return names
 
 
 def push_settings(cfg):
@@ -2985,7 +3017,7 @@ def git_env_args(args):
     return out
 
 
-STORE_DATA = ("config", "projects", "desktop", "ccshare.json", "mcp.json", ENC_DIR)
+STORE_DATA = ("config", "projects", "desktop", "ccshare.json", "mcp.json", "plugins.json", ENC_DIR)
 
 
 def cmd_init(args):
@@ -3253,7 +3285,7 @@ def cmd_push(args):
             print("設定を送信しました。")
         else:
             print("設定は送信しませんでした: 別のデバイスで更新されています。先に pull してください。")
-        print("\n".join(sync_user_mcp(cfg, state, push=True)))
+        print("\n".join(sync_user_mcp(cfg, state, push=True) + sync_plugins(cfg, push=True)))
     for key, root in target_projects(cfg, args):
         link_project(cfg, root, key, quiet=True)
         print("\n".join(push_project(cfg, state, key, root)))
@@ -3268,7 +3300,7 @@ def cmd_pull(args):
     if not args.no_settings:
         pull_settings(cfg)
         state["settings_base"] = config_hash(cfg)
-        print("\n".join(sync_user_mcp(cfg, state, push=False)))
+        print("\n".join(sync_user_mcp(cfg, state, push=False) + sync_plugins(cfg, push=False)))
     for key, root in target_projects(cfg, args):
         lines, _n = pull_project(cfg, state, key, root)
         print("\n".join(lines))
@@ -3364,6 +3396,7 @@ def cmd_status(args):
 
 ITEM_DESC = {"plans": "プランモードのプラン", "file-history": "編集前のスナップショット (チェックポイントの復元)",
              "mcp": "MCP サーバの設定 (秘密の値は送らない)",
+             "plugins": "入れているプラグインとマーケットプレイス (ほかの PC にも同じものを入れる)",
              "worktree": "作業中のファイル (コミット前の変更・git の無いフォルダのファイル)"}
 
 
@@ -3404,6 +3437,9 @@ def cmd_items(args):
         store_commit(cfg, "ccshare: items {} {} from {}".format(args.action, args.name, device_id(cfg)))
     extra = opts.get("extra_items", [])
     print("既定: " + ", ".join(CONFIG_ITEMS))
+    refs = [i for i in settings_refs(cfg) if i not in CONFIG_ITEMS and i not in extra]
+    if refs:
+        print("settings.json から使っているので共有: " + ", ".join(refs))
     print("追加: " + (", ".join(extra) or "(なし)"))
     rest = [i for i in OPTIONAL_ITEMS if i not in extra]
     if rest:
@@ -3417,6 +3453,8 @@ def remove_linked_data(cfg, name):
     st = store_path(cfg)
     if name == "mcp":
         targets = [st / "mcp.json"] + list((st / "projects").glob("*/mcp.json"))
+    elif name == "plugins":
+        targets = [st / "plugins.json"]
     else:
         targets = list((st / "projects").glob("*/" + name))
     for t in targets:
@@ -3912,7 +3950,8 @@ def choices_state(cfg):
     extra = opts.get("extra_items", [])
     items = [{"name": n, "on": on, "desc": ITEM_DESC[n]} for n, on in linked_items(cfg).items()]
     items += [{"name": n, "on": n in extra, "desc": "~/.claude/" + n} for n in dict.fromkeys(OPTIONAL_ITEMS + extra)]
-    return {"device": cfg.get("device"), "always_shared": CONFIG_ITEMS, "items": items, "projects": project_list(cfg)}
+    refs = [i for i in settings_refs(cfg) if i not in CONFIG_ITEMS and i not in extra]
+    return {"device": cfg.get("device"), "always_shared": CONFIG_ITEMS + refs, "items": items, "projects": project_list(cfg)}
 
 
 def apply_changes(cfg, body):
@@ -4043,6 +4082,8 @@ def apply_changes(cfg, body):
             for key, root in to_push.items():
                 msgs.extend(push_project(cfg, state, key, root))
             save_state(state)
+        if (body.get("items") or {}).get("plugins"):
+            msgs.extend(push_plugins(cfg))  # オンにしたら、このデバイスのプラグインをすぐ送る
         store_commit(cfg, "ccshare: settings from {}".format(device_id(cfg)))
     return msgs
 
@@ -4458,6 +4499,299 @@ def run_claude(claude, args, timeout=300, cwd=None):
     return r.returncode, result, plain_output((r.stdout or "") + "\n" + (r.stderr or ""))
 
 
+# ---------------------------------------------------------------- プラグインの共有 (items add plugins)
+# このデバイスに入れたプラグイン (user スコープ) と、その入手元のマーケットプレイスを共有先の plugins.json に置き、
+# ほかのデバイスでは公式の `claude plugin marketplace add` と `claude plugin install` で同じものを入れる。
+# 有効・無効の切り替えは settings.json の enabledPlugins として、設定と一緒に共有している。
+# project スコープのものは作業フォルダの .claude/settings.json (git で共有) に、local スコープのものはそのデバイスだけに
+# 書かれるので扱わない。追加と削除はプラグインごとの 3-way (前回の同期の状態は ~/.ccshare/plugins-state.json)。
+
+SELF_PLUGINS = ("session-sync", "session-share")
+PLUGIN_NOTE = "plugins-note.json"
+
+
+def plugins_store_file(cfg):
+    return store_path(cfg) / "plugins.json"
+
+
+def plugins_state():
+    return load_json(ccshare_dir() / "plugins-state.json", {})
+
+
+def save_plugins_state(s):
+    save_json(ccshare_dir() / "plugins-state.json", s)
+
+
+def source_id(src):
+    """同じマーケットプレイスかを比べるための文字列 (デバイスごとの名前やパスの書き方によらない)。src は共有先の表記"""
+    src = src if isinstance(src, dict) else {}
+    kind = src.get("source")
+    if kind == "github" and src.get("repo"):
+        return "git:github.com/" + str(src["repo"]).strip("/").lower()
+    if kind in ("git", "url") and src.get("url"):
+        u = str(src["url"])
+        return ("git:" if kind == "git" or u.endswith(".git") else "url:") + (
+            normalize_remote(u) if kind == "git" else u.strip().rstrip("/").lower())
+    if kind in ("directory", "file") and src.get("path"):
+        return kind + ":" + str(src["path"]).replace("\\", "/").rstrip("/").lower()
+    return json.dumps(src, sort_keys=True)
+
+
+def local_plugins():
+    """(このデバイスの user スコープのプラグイン {ID: 版}, マーケットプレイス {名前: 共有先の表記の入手元})"""
+    pdir = claude_dir() / "plugins"
+    installed = load_json(pdir / "installed_plugins.json", {}).get("plugins") or {}
+    known = load_json(pdir / "known_marketplaces.json", {}) or {}
+    mapper = PathMapper(None)
+    mkts = {k: mapper.walk(v.get("source") or {}, mapper.to_store) for k, v in known.items() if isinstance(v, dict)}
+    plugins = {}
+    for pid, entries in installed.items():
+        name, _, mkt = pid.partition("@")
+        if not mkt or name in SELF_PLUGINS:
+            continue
+        for e in entries if isinstance(entries, list) else [entries]:
+            if isinstance(e, dict) and (e.get("scope") or "user") == "user":
+                plugins[pid] = e.get("version")
+    return plugins, mkts
+
+
+def to_store_ids(local, mkts, stored_mkts):
+    """手元の ID -> 共有先の ID。同じ入手元のマーケットプレイスを別の名前で登録したデバイスがあるので、入手元で突き合わせる。"""
+    by_src = {}
+    for k, src in stored_mkts.items():
+        by_src.setdefault(source_id(src), k)
+    out = {}
+    for pid in local:
+        name, _, mkt = pid.partition("@")
+        sk = mkt if mkt in stored_mkts and source_id(stored_mkts[mkt]) == source_id(mkts.get(mkt)) else None
+        sk = sk or (by_src.get(source_id(mkts[mkt])) if mkt in mkts else None) or mkt
+        out["{}@{}".format(name, sk)] = pid
+    return out
+
+
+def push_plugins(cfg):
+    """手元のプラグインを共有先の plugins.json に送る。戻り値: 表示用の行"""
+    sf = plugins_store_file(cfg)
+    data = load_json(sf, {})
+    stored, stored_mkts = dict(data.get("plugins") or {}), dict(data.get("marketplaces") or {})
+    local, mkts = local_plugins()
+    ids = to_store_ids(local, mkts, stored_mkts)
+    with store_lock(wait=30, name="plugins.lock") as got:
+        if not got:
+            return ["プラグイン: ほかの処理が終わらないので、今回は送りませんでした (次に送ります)。"]
+        state = plugins_state()
+        base = state.setdefault("base", {})
+        added, removed = [], []
+        for sid in sorted(set(ids) | set(stored)):
+            L, S, B = sid in ids, sid in stored, base.get(sid)
+            if L and S:
+                base[sid] = True
+            elif L and not B:
+                lid = ids[sid]
+                mk = sid.partition("@")[2]
+                stored[sid] = {"version": local[lid]}
+                if mk not in stored_mkts and lid.partition("@")[2] in mkts:
+                    stored_mkts[mk] = mkts[lid.partition("@")[2]]
+                base[sid] = True
+                added.append(sid)
+            elif S and not L and B:
+                del stored[sid]  # このデバイスで外した
+                base.pop(sid, None)
+                removed.append(sid)
+        save_plugins_state(state)
+    used = {sid.partition("@")[2] for sid in stored}
+    stored_mkts = {k: v for k, v in stored_mkts.items() if k in used}
+    out = {"plugins": stored, "marketplaces": stored_mkts}
+    if out != {"plugins": data.get("plugins") or {}, "marketplaces": data.get("marketplaces") or {}}:
+        save_json(sf, out)
+    lines = []
+    if added:
+        lines.append("プラグイン: {} を共有しました".format(", ".join(added)))
+    if removed:
+        lines.append("プラグイン: {} を共有から外しました (このデバイスで外したため)".format(", ".join(removed)))
+    return lines
+
+
+def marketplace_spec(src):
+    """claude plugin marketplace add に渡す引数 (手元の表記) か None"""
+    mapper = PathMapper(None)
+    src = mapper.walk(src or {}, mapper.to_local)
+    kind = src.get("source")
+    ref = "#" + src["ref"] if src.get("ref") else ""
+    if kind == "github" and src.get("repo"):
+        args = [src["repo"] + ref]
+    elif kind in ("git", "url") and src.get("url"):
+        args = [src["url"] + (ref if kind == "git" else "")]
+    elif kind in ("directory", "file") and src.get("path"):
+        if not Path(src["path"]).exists():
+            return None
+        args = [src["path"]]
+    else:
+        return None
+    if src.get("sparsePaths"):
+        args += ["--sparse"] + list(src["sparsePaths"])
+    return args
+
+
+def plugin_plan(cfg):
+    """共有先と手元を比べて、入れるもの・外すもの。(install [(共有先 ID, 入手元)], remove [手元の ID], ids, base を持つ state)"""
+    data = load_json(plugins_store_file(cfg), {})
+    stored, stored_mkts = data.get("plugins") or {}, data.get("marketplaces") or {}
+    local, mkts = local_plugins()
+    ids = to_store_ids(local, mkts, stored_mkts)
+    state = plugins_state()
+    base = state.setdefault("base", {})
+    install, remove = [], []
+    for sid in sorted(set(ids) | set(stored)):
+        L, S, B = sid in ids, sid in stored, base.get(sid)
+        if L and S:
+            base[sid] = True
+        elif S and not L and not B:
+            install.append((sid, stored_mkts.get(sid.partition("@")[2])))
+        elif L and not S and B:
+            remove.append((sid, ids[sid]))  # ほかのデバイスで外した
+    return install, remove, state
+
+
+def local_marketplace_for(src, key):
+    """入手元が同じ、手元のマーケットプレイスの名前"""
+    _p, mkts = local_plugins()
+    if key in mkts and (src is None or source_id(mkts[key]) == source_id(src)):
+        return key
+    if src is not None:
+        for k, v in mkts.items():
+            if source_id(v) == source_id(src):
+                return k
+    return None
+
+
+def pull_plugins(cfg):
+    """共有先のプラグインをこのデバイスに入れる (ほかのデバイスで外したものは外す)。戻り値: (入れた・外した ID, 表示用の行)"""
+    with store_lock(wait=0, name="plugins.lock") as got:
+        if not got:
+            return [], []
+        install, remove, state = plugin_plan(cfg)
+        base = state["base"]
+        if not install and not remove:
+            save_plugins_state(state)
+            return [], []
+        claude = claude_command()
+        if not claude:
+            lines = ["プラグイン: claude コマンドが見つからないので、ほかのデバイスのプラグインを入れられませんでした。"
+                     "ターミナル (Windows は PowerShell) で次を実行してください:"]
+            for sid, src in install:
+                name, _, mk = sid.partition("@")
+                local_mk = local_marketplace_for(src, mk)
+                spec = marketplace_spec(src)
+                if spec and not local_mk:
+                    lines.append("  claude plugin marketplace add " + " ".join(spec))
+                lines.append("  claude plugin install {}@{} --scope user".format(name, local_mk or mk))
+            return [], lines
+        done, lines = [], []
+        for sid, src in install:
+            name, _, mk = sid.partition("@")
+            local_mk = local_marketplace_for(src, mk)
+            if not local_mk:
+                spec = marketplace_spec(src)
+                if not spec:
+                    lines.append("プラグイン: {} の入手元 ({}) をこのデバイスで使えないので入れませんでした".format(
+                        sid, json.dumps(src or {}, ensure_ascii=False)))
+                    continue
+                code, res, out = run_claude(claude, ["plugin", "marketplace", "add"] + spec + ["--json"])
+                local_mk = local_marketplace_for(src, mk) or ((res or {}).get("marketplace") if code == 0 else None)
+                if not local_mk:
+                    lines.append("プラグイン: マーケットプレイス {} を追加できませんでした: {}".format(
+                        " ".join(spec), (res or {}).get("message") or out.strip()[-300:]))
+                    continue
+            lid = "{}@{}".format(name, local_mk)
+            code, res, out = run_claude(claude, ["plugin", "install", lid, "--scope", "user", "--json"])
+            if code == 0 and (not res or res.get("outcome") in (None, "ok")):
+                base[sid] = True
+                done.append(lid)
+            else:
+                lines.append("プラグイン: {} を入れられませんでした: {}".format(
+                    lid, (res or {}).get("message") or out.strip()[-300:]))
+        removed = []
+        for sid, lid in remove:
+            code, res, out = run_claude(claude, ["plugin", "uninstall", lid, "--scope", "user", "--json"])
+            if code == 0 and (not res or res.get("outcome") in (None, "ok")):
+                removed.append(lid)
+                base.pop(sid, None)
+            else:
+                lines.append("プラグイン: {} を外せませんでした: {}".format(lid, (res or {}).get("message") or out.strip()[-300:]))
+        save_plugins_state(state)
+    if done:
+        lines.insert(0, "プラグイン: ほかのデバイスで入れた {} を入れました。/reload-plugins と打つか、開き直すと使えます。".format(", ".join(done)))
+    if removed:
+        lines.insert(0, "プラグイン: ほかのデバイスで外した {} を外しました。".format(", ".join(removed)))
+    return done + removed, lines
+
+
+def sync_plugins(cfg, push):
+    """設定と一緒に呼ぶ。items add plugins でオンにしたときだけ。戻り値: 表示用の行"""
+    if not linked_items(cfg).get("plugins"):
+        return []
+    try:
+        return push_plugins(cfg) if push else pull_plugins(cfg)[1]
+    except (RuntimeError, OSError) as e:
+        return ["プラグイン: {}".format(e)]
+
+
+def start_plugin_pull(cfg):
+    """起動時のフック用: 入れるものがあれば、時間がかかるのでバックグラウンドで入れる (結果は次の起動時に知らせる)。"""
+    if not linked_items(cfg).get("plugins"):
+        return
+    install, remove, _s = plugin_plan(cfg)
+    if not install and not remove:
+        return
+    log = ccshare_dir() / "plugins.log"
+    cmd = [sys.executable, str(Path(__file__).resolve()), "plugins", "pull", "--note"]
+    with open(log, "a", encoding="utf-8") as f:
+        kw = {"creationflags": 0x08000000 | 0x00000200} if is_windows() else {"start_new_session": True}
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=f, env=desktop_env(), **kw)
+
+
+def take_plugin_note():
+    """バックグラウンドで入れた結果 (1 回だけ知らせる)"""
+    p = ccshare_dir() / PLUGIN_NOTE
+    note = load_json(p, None)
+    if note:
+        try:
+            p.unlink()
+        except OSError:
+            pass
+    return note
+
+
+def cmd_plugins(args):
+    """共有しているプラグインの一覧 / 今すぐ送る・入れる。"""
+    cfg = load_config()
+    store_fetch(cfg)
+    if args.action in ("push", "pull") and not linked_items(cfg).get("plugins"):
+        raise RuntimeError("プラグインは共有していません。/session-sync:items add plugins か設定画面でオンにしてください。")
+    if args.action == "push":
+        print("\n".join(push_plugins(cfg)) or "プラグイン: 送るものはありません。")
+        store_commit(cfg, "ccshare: plugins from {}".format(device_id(cfg)))
+        return
+    if args.action == "pull":
+        done, lines = pull_plugins(cfg)
+        print("\n".join(lines) or "プラグイン: 入れるものはありません。")
+        if args.note and lines:
+            save_json(ccshare_dir() / PLUGIN_NOTE, {"at": now(), "changed": done, "lines": lines})
+        return
+    data = load_json(plugins_store_file(cfg), {})
+    local, mkts = local_plugins()
+    ids = to_store_ids(local, mkts, data.get("marketplaces") or {})
+    print("プラグインの共有: {}".format("オン" if linked_items(cfg).get("plugins") else "オフ (/session-sync:items add plugins でオン)"))
+    for sid in sorted(set(ids) | set(data.get("plugins") or {})):
+        where = "両方" if sid in ids and sid in (data.get("plugins") or {}) else ("このデバイスだけ" if sid in ids else "共有先だけ")
+        print("  {}  ({})".format(sid, where))
+    install, remove, _s = plugin_plan(cfg)
+    if linked_items(cfg).get("plugins") and (install or remove):
+        print("次の取り込みで入れる: {} / 外す: {}".format(", ".join(s for s, _ in install) or "なし",
+                                                       ", ".join(l for _, l in remove) or "なし"))
+
+
 def cmd_update(args):
     """新しい版を確かめる (--check) / 公式の claude plugin コマンドで更新する。"""
     info = update_info(force=args.force or not args.check)
@@ -4697,7 +5031,7 @@ def cmd_encrypt(args):
         encrypt_off(cfg)
 
 
-PLAIN_DATA = ("config", "projects", "desktop", "ccshare.json", "mcp.json")
+PLAIN_DATA = ("config", "projects", "desktop", "ccshare.json", "mcp.json", "plugins.json")
 
 
 def encrypt_on(cfg, args):
@@ -5118,6 +5452,13 @@ def cmd_hook(args):
             pull_settings(cfg)
             state["settings_base"] = config_hash(cfg)
             print("\n".join(sync_user_mcp(cfg, state, push=False)))
+            note = take_plugin_note()
+            if note and note.get("changed"):
+                out.write("session-sync: " + note["lines"][0] + "\n")
+            try:
+                start_plugin_pull(cfg)  # 時間がかかるのでバックグラウンドで
+            except Exception as e:  # noqa
+                print("ccshare: プラグイン: {}".format(e))
             lines, n = pull_project(cfg, state, key, root, skip={data.get("session_id")})
             save_state(state)
             print("\n".join(lines))
@@ -5132,7 +5473,8 @@ def cmd_hook(args):
                     print("ccshare: ほかの送信が終わらないので、今回は送りませんでした (次に送ります)。", file=sys.stderr)
                     return
                 state = load_state()
-                print("\n".join(sync_user_mcp(cfg, state, push=True) + push_project(cfg, state, key, root)))
+                print("\n".join(sync_user_mcp(cfg, state, push=True) + sync_plugins(cfg, push=True)
+                                + push_project(cfg, state, key, root)))
                 save_state(state)
                 store_commit(cfg, "ccshare: auto push from {} at {}".format(device_id(cfg), now()))
     except BaseException as e:  # noqa
@@ -5271,7 +5613,7 @@ def main():
     sp.add_parser("status").set_defaults(fn=cmd_status)
     a = sp.add_parser("items", help="共有する設定項目の確認・追加・削除")
     a.add_argument("action", nargs="?", choices=["list", "add", "remove"], default="list")
-    a.add_argument("name", nargs="?", help="~/.claude 直下の名前 (例: rules) か plans / file-history / mcp")
+    a.add_argument("name", nargs="?", help="~/.claude 直下の名前 (例: rules) か plans / file-history / mcp / plugins")
     a.set_defaults(fn=cmd_items)
     for name in ("exclude", "include"):
         a = sp.add_parser(name, help="作業フォルダ・セッションを同期から外す" if name == "exclude" else "除外を取り消す")
@@ -5348,6 +5690,10 @@ def main():
     a.add_argument("--show", action="store_true", help=argparse.SUPPRESS)
     a.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     a.set_defaults(fn=cmd_encrypt)
+    a = sp.add_parser("plugins", help="共有しているプラグインの一覧 / 今すぐ送る (push)・入れる (pull)")
+    a.add_argument("action", nargs="?", choices=["list", "push", "pull"], default="list")
+    a.add_argument("--note", action="store_true", help=argparse.SUPPRESS)
+    a.set_defaults(fn=cmd_plugins)
     a = sp.add_parser("auto", help="起動時 pull / 終了時 push の自動化 (このデバイス)")
     a.add_argument("state", nargs="?", choices=["on", "off"])
     a.add_argument("--turns", choices=["on", "off"], help="Claude が答えるたびにも送るか (既定: on)")
