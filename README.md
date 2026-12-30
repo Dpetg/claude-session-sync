@@ -19,6 +19,8 @@ A Claude Code plugin that shares your **conversation history and settings** betw
 - Hand over uncommitted changes and unpushed commits to another device and keep working (`/session-sync:worktree`, see [Handing over work in progress](#handing-over-work-in-progress))
 - Folders without git are shared without naming them, as long as they sit at the same place under your home folder on each device; their files can be handed over too
 - Plan-mode plans travel with their conversation. Pre-edit snapshots (file-history) and MCP server settings (without secret values) can be shared too
+- `/session-sync:restore` puts settings and MCP settings back to how they were before a pull changed them ([Restoring settings](#restoring-settings))
+- `/session-sync:devices` lists the devices using the sync repository with the time each last sent, and unregisters devices you no longer use ([Managing devices](#managing-devices))
 - Installed plugins and their marketplaces can be shared too, and the same plugins are installed on your other PCs ([Plugins](#plugins))
 - When a new version is out, the settings pane and the band above the prompt say so, and the pane's update button installs it ([Updating the plugin](#updating-the-plugin))
 
@@ -179,6 +181,39 @@ For settings that must differ per OS (such as a statusLine command), put them in
   - On pull, a redacted value is filled from the same server on this device. If it is missing there, the server is not added and the missing values are listed; add it once with `claude mcp add` and it syncs from then on. Referencing per-device environment variables with `${VAR}` works best.
   - Servers sync one by one: a server removed on one device is removed on the other, and when both devices changed a server, the local one is kept. `~/.claude.json` is backed up to `~/.ccshare/backup-claude-json/` before it is changed. Changes take effect the next time Claude Code starts.
 
+## Restoring settings
+
+Before a pull overwrites settings in `~/.claude` (settings.json, CLAUDE.md, skills, added items), the previous state is saved in `~/.ccshare/backup/<time>/` (the latest 10). Before MCP settings are changed, `~/.claude.json` is saved in `~/.ccshare/backup-claude-json/`.
+
+```
+/session-sync:restore              # list the backups
+/session-sync:restore latest       # go back to before the last pull
+/session-sync:restore <ID>         # go back to a chosen backup
+/session-sync:restore <ID> --share # also send it, so other devices get it on their next pull
+```
+
+The settings pane (`/session-sync-settings`) has the same in its "Devices and restore" tab.
+
+- The state before restoring is saved too, so a restore can be undone.
+- Items a pull added (for example `rules` after it was shared) are removed by the restore.
+- Without `--share` the restored settings stay on this device only. Pulls leave them alone until another device changes the shared settings; then pulls apply again (after another backup).
+- For MCP, only the MCP server settings in `~/.claude.json` are restored (sign-in data and the rest stay). Restored MCP settings are sent to other devices on the next push.
+- Restart Claude Code to be sure restored settings take effect.
+
+## Managing devices
+
+```
+/session-sync:devices                   # devices using the sync repository, and when each last sent
+/session-sync:devices remove <name>     # unregister a device you no longer use
+/session-sync:devices rename <new name> # rename this device
+```
+
+The "Devices and restore" tab of the settings pane shows the same. Devices that have not sent anything for 30 days are marked.
+
+- Each device writes `devices/<name>.json` (name, OS, plugin version, time) whenever it sends something (not on pull only). Devices on versions before v0.25.0 still appear, found from project and pushed-session records.
+- Unregistering removes only that device's records (desktop app list, project paths, share requests, pushed-session records). **Shared sessions stay.** If that device syncs again, it registers itself again.
+- This device itself cannot be unregistered.
+
 
 ## Handing over work in progress
 
@@ -274,6 +309,7 @@ bash tests/plugins.sh         # sharing plugins, and files that settings.json ru
 bash tests/choose.sh          # the listing (choices) and apply commands behind the settings pane and /session-sync:choose
 bash tests/update.sh          # checking for and installing a new plugin version (claude plugin update)
 bash tests/rename.sh          # switching over from the old name session-share
+bash tests/devices.sh          # restoring settings, device list, unregister, rename
 bash tests/encrypt.sh          # encryption, key transfer, concurrent pushes, mixing with old versions (needs pip install cryptography)
 (cd plugins/session-sync && claude plugin test)   # the settings pane (a mod): toggling and saving
 (cd plugins/session-share && claude plugin test)  # the transitional pane

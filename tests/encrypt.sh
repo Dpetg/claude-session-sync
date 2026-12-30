@@ -74,7 +74,9 @@ import sys; sys.path.insert(0, '$(dirname "$S")'); import ccshare, os
 print(ccshare.format_key(os.urandom(32)))" > "$T/wrong.txt"
 OUT=$(dev B python3 "$S" encrypt import --file "$T/wrong.txt" 2>&1) && fail "違う鍵を取り込めてしまった"
 echo "$OUT" | grep -F "違います" >/dev/null || fail "違う鍵のエラー: $OUT"
-sed 's/ccsk1-\(.\)/ccsk1-x/' "$KEYFILE" > "$T/typo.txt"
+# 鍵の 1 文字目を別の文字に変える (元が x のこともあるので、そのときは y に。いつも x にすると 1/32 の確率で同じ鍵のままになる)
+sed -e 's/ccsk1-x/ccsk1-Y/' -e 's/ccsk1-[^Y]/ccsk1-x/' -e 's/ccsk1-Y/ccsk1-y/' "$KEYFILE" > "$T/typo.txt"
+cmp -s "$KEYFILE" "$T/typo.txt" && fail "打ち間違えた鍵を作れていない"
 OUT=$(dev B python3 "$S" encrypt import --file "$T/typo.txt" 2>&1) && fail "打ち間違えた鍵を取り込めてしまった"
 # 鍵の受け渡し: A で書き出し (端末でなければ --file か --show)、B で標準入力から取り込む
 dev A python3 "$S" encrypt key --file "$T/key.txt" >/dev/null

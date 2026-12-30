@@ -656,6 +656,10 @@ def _store_commit(cfg, message):
         record_desktop(cfg)
     except Exception as e:  # noqa: アプリの記録を読めなくても、送るのは止めない
         print("ccshare: デスクトップアプリの一覧を読めませんでした: {}".format(e), file=sys.stderr)
+    try:
+        record_device(cfg)
+    except Exception as e:  # noqa
+        print("ccshare: デバイスの記録を書けませんでした: {}".format(e), file=sys.stderr)
     st = repo_path(cfg)
     encrypted = store_encryption(cfg)
     if encrypted:
@@ -2821,13 +2825,66 @@ def tree_digests(root):
     return {str(p.relative_to(root)): file_digest(p) for p in root.rglob("*") if p.is_file()}
 
 
-def pull_settings(cfg, keep_backups=5):
+SETTINGS_BACKUPS = 10
+
+
+def settings_hold_file():
+    return ccshare_dir() / "settings-hold.json"
+
+
+def settings_held(cfg):
+    """「元に戻す」で戻した設定を、共有先の設定が変わるまで上書きしないための印。戻り値: 印 (無ければ None)"""
+    hold = load_json(settings_hold_file(), None)
+    if not isinstance(hold, dict):
+        return None
+    if hold.get("config") == config_hash(cfg):
+        return hold
+    settings_hold_file().unlink()  # 共有先の設定がその後に変わった: いつも通り反映する
+    return None
+
+
+def new_backup(reason):
+    root = ccshare_dir() / "backup"
+    b = root / datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    return b, {"at": now(), "reason": reason, "items": [], "created": []}
+
+
+def save_backup(backup, manifest, keep=SETTINGS_BACKUPS, protect=None):
+    """控えに何か入れたときだけ manifest.json を書き、古い控えを消す (protect は消さない)。"""
+    if not (manifest["items"] or manifest["created"]):
+        return False
+    backup.mkdir(parents=True, exist_ok=True)
+    save_json(backup / "manifest.json", manifest)
+    root = backup.parent
+    olds = sorted(p for p in root.iterdir() if p.is_dir() and p != protect)
+    for old in olds[:-keep]:
+        shutil.rmtree(old, ignore_errors=True)
+    return True
+
+
+def backup_item(backup, manifest, item):
+    """~/.claude/<item> を控えに写す。手元に無いものは、元に戻すときに消すものとして記録する。"""
+    d = claude_dir() / item
+    if d.exists():
+        b = backup / item
+        b.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(d, b) if d.is_dir() else shutil.copy2(d, b)
+        manifest["items"].append(item)
+    else:
+        manifest["created"].append(item)
+
+
+def pull_settings(cfg, keep_backups=SETTINGS_BACKUPS):
     st = store_path(cfg) / "config"
     if not st.is_dir():
         return
+    hold = settings_held(cfg)
+    if hold:
+        print("設定は {} に元に戻したままにしています (ほかのデバイスで設定が変わったら、また反映します)。".format(
+            hold.get("at", "")[:16].replace("T", " ")))
+        return
     dst = claude_dir()
-    backup_root = ccshare_dir() / "backup"
-    backup = backup_root / datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    backup, manifest = new_backup("pull")
     mapper = PathMapper(None)
     changed = []
     for item in config_items(cfg):
@@ -2846,10 +2903,7 @@ def pull_settings(cfg, keep_backups=5):
             # 手元にだけあるもの (新しく作ったスキル等) は消さないので、共有先の分が一致していれば変更なし
             if all(local.get(k) == v for k, v in incoming.items()):
                 continue
-        if d.exists():
-            b = backup / item
-            b.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(d, b) if d.is_dir() else shutil.copy2(d, b)
+        backup_item(backup, manifest, item)
         if item == "settings.json":
             save_json(d, new)
         elif s.is_dir():
@@ -2860,11 +2914,373 @@ def pull_settings(cfg, keep_backups=5):
         changed.append(item)
     if changed:
         print("設定を反映しました: {}".format(", ".join(changed)))
-    if backup.exists():
-        print("  以前の設定のバックアップ: {}".format(backup))
-        olds = sorted(p for p in backup_root.iterdir() if p.is_dir())
-        for old in olds[:-keep_backups]:
-            shutil.rmtree(old, ignore_errors=True)
+    if save_backup(backup, manifest, keep_backups):
+        print("  以前の設定の控え: {} (`/session-sync:restore` で元に戻せます)".format(backup))
+
+
+# ---------------------------------------------------------------- 設定を元に戻す
+# 取り込みで設定を書き換える前の控え (~/.ccshare/backup/<日時>/) と、MCP の設定を書き換える前の
+# ~/.claude.json の控え (~/.ccshare/backup-claude-json/<日時>.json) から戻す。戻す前の状態も控えに残すので、
+# 戻したこと自体もまた戻せる。
+
+def backup_time(name):
+    m = re.match(r"(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)", name)
+    return "{}-{}-{} {}:{}:{}".format(*m.groups()) if m else name
+
+
+def settings_backups():
+    """控えの一覧 (新しい順): [{"id", "kind": settings | mcp, "at", "reason", "items", "created", "path"}]"""
+    out = []
+    root = ccshare_dir() / "backup"
+    for d in sorted(root.iterdir()) if root.is_dir() else ():
+        if not d.is_dir():
+            continue
+        m = load_json(d / "manifest.json", None)
+        if not isinstance(m, dict):  # manifest.json が無い古い版の控え: 中身から項目を読む
+            m = {"reason": "pull", "items": sorted(p.name for p in d.iterdir()), "created": []}
+        out.append({"id": d.name, "kind": "settings", "at": backup_time(d.name), "reason": m.get("reason", "pull"),
+                    "items": list(m.get("items", [])), "created": list(m.get("created", [])), "path": str(d)})
+    root = ccshare_dir() / "backup-claude-json"
+    for f in sorted(root.glob("*.json")) if root.is_dir() else ():
+        data = load_json(f, None)
+        if not isinstance(data, dict):
+            continue
+        n = len(data.get("mcpServers") or {})
+        np = sum(1 for v in (data.get("projects") or {}).values() if isinstance(v, dict) and v.get("mcpServers"))
+        out.append({"id": "mcp-" + f.stem, "kind": "mcp", "at": backup_time(f.stem),
+                    "reason": "restore" if f.stem.endswith("-restore") else "pull",
+                    "items": ["MCP (全作業フォルダ共通 {} 件{})".format(n, ", 作業フォルダごと {} か所".format(np) if np else "")],
+                    "created": [], "path": str(f)})
+    out.sort(key=lambda b: b["id"].replace("mcp-", ""), reverse=True)
+    return out
+
+
+def find_backup(ident):
+    rows = settings_backups()
+    if not rows:
+        raise RuntimeError("元に戻せる控えがありません (取り込みで設定を書き換えたときに作られます)。")
+    if ident in (None, "", "latest"):
+        rows = [b for b in rows if b["reason"] != "restore"] or rows
+        return rows[0]
+    hits = [b for b in rows if b["id"] == ident] or [b for b in rows if b["id"].startswith(ident) or b["id"].replace("mcp-", "").startswith(ident)]
+    if len(hits) != 1:
+        raise RuntimeError("控え {} が{}。`/session-sync:restore list` で ID を確かめてください。".format(
+            ident, "見つかりません" if not hits else "複数あります"))
+    return hits[0]
+
+
+def restore_settings_backup(b):
+    """控えの項目で ~/.claude を書き戻す。戻す前の状態は新しい控えに残す。戻り値: 戻す前の控えのパス"""
+    src = Path(b["path"])
+    names = list(b["items"]) + list(b["created"])
+    before, manifest = new_backup("restore")
+    for item in names:
+        backup_item(before, manifest, item)
+    saved = save_backup(before, manifest, protect=src)
+    dst = claude_dir()
+    for item in names:
+        d = dst / item
+        if d.is_dir():
+            shutil.rmtree(d)
+        elif d.exists():
+            d.unlink()
+        s = src / item
+        if item in b["items"] and s.exists():
+            d.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(s, d) if s.is_dir() else shutil.copy2(s, d)
+    return before if saved else None
+
+
+def restore_mcp_backup(b):
+    """~/.claude.json の控えから MCP の設定 (全作業フォルダ共通と作業フォルダごと) だけを書き戻す。
+    ~/.claude.json のほかの値 (ログイン情報など) は今のまま。"""
+    old = load_json(Path(b["path"]), {})
+    p = claude_json_path()
+    fresh = load_claude_json() if p.exists() else {}
+    if p.exists():
+        d = ccshare_dir() / "backup-claude-json"
+        d.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p, d / (datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f") + "-restore.json"))
+    if old.get("mcpServers"):
+        fresh["mcpServers"] = old["mcpServers"]
+    else:
+        fresh.pop("mcpServers", None)
+    oldp = old.get("projects") or {}
+    for k, v in (fresh.get("projects") or {}).items():
+        if isinstance(v, dict):
+            was = oldp.get(k, {}).get("mcpServers") if isinstance(oldp.get(k), dict) else None
+            if was:
+                v["mcpServers"] = was
+            else:
+                v.pop("mcpServers", None)
+    for k, v in oldp.items():
+        if isinstance(v, dict) and v.get("mcpServers") and k not in (fresh.get("projects") or {}):
+            fresh.setdefault("projects", {})[k] = {"mcpServers": v["mcpServers"]}
+    write_text(p, json.dumps(fresh, ensure_ascii=False, indent=2) + "\n")
+
+
+def cmd_restore(args):
+    if args.target in (None, "list"):
+        rows = settings_backups()
+        if args.json:
+            hold = load_json(settings_hold_file(), None)
+            print_json({"backups": rows, "held": hold if isinstance(hold, dict) else None})
+            return
+        if not rows:
+            print("元に戻せる控えはまだありません。取り込みで設定や MCP の設定を書き換えるときに、前の状態を控えます。")
+            return
+        print("元に戻せる控え (新しい順。`/session-sync:restore <ID>` で戻します):")
+        for b in rows:
+            what = ", ".join(b["items"] + ["{} (取り込みで追加)".format(c) for c in b["created"]])
+            print("  {}  {}  {}  {}".format(b["id"], b["at"], "戻す前の状態" if b["reason"] == "restore" else "取り込みの前", what))
+        return
+    cfg = load_config()
+    b = find_backup(None if args.target == "latest" else args.target)
+    if b["kind"] == "mcp":
+        restore_mcp_backup(b)
+        print("MCP の設定を {} の状態に戻しました (Claude Code の次回起動から有効)。".format(b["at"]))
+        print("  次に送るとき、戻した MCP の設定がほかのデバイスにも送られます。")
+        return
+    try:
+        store_fetch(cfg)
+    except Exception as e:  # noqa: つながらなくても、手元の設定は戻せる
+        print("ccshare: 共有先を読めませんでした ({})。手元の設定だけ戻します。".format(e), file=sys.stderr)
+    before = restore_settings_backup(b)
+    print("設定を {} の状態に戻しました: {}".format(b["at"], ", ".join(b["items"] + b["created"])))
+    if before:
+        print("  戻す前の設定も控えました ({})。".format(before.name))
+    if args.share:
+        state = load_state()
+        if store_config_empty(cfg) or state.get("settings_base") == config_hash(cfg):
+            push_settings(cfg)
+            state["settings_base"] = config_hash(cfg)
+            save_state(state)
+            store_commit(cfg, "ccshare: restore settings from {}".format(device_id(cfg)))
+            print("  戻した設定を共有先にも送りました。ほかのデバイスは次の取り込みで、この設定になります。")
+            if settings_hold_file().exists():
+                settings_hold_file().unlink()
+            return
+        print("  共有先には送りませんでした: ほかのデバイスで設定が更新されています。")
+    save_json(settings_hold_file(), {"at": now(), "backup": b["id"], "config": config_hash(cfg)})
+    print("  このデバイスでは、ほかのデバイスで設定が変わるまで、共有先の設定で上書きしません。"
+          "ほかのデバイスにも広げるときは `/session-sync:restore {} --share` か `/session-sync:push` を使ってください。".format(b["id"]))
+
+
+# ---------------------------------------------------------------- デバイスの管理
+# 各デバイスは、共有先に送るたびに devices/<デバイス>.json に名前・OS・版・最後に送った時刻を書く
+# (取り込むだけのときは書かない: 共有先の引っ越しで、履歴が分かれないように)。古い版のデバイスは、
+# 作業フォルダの記録 (project.json)・送ったセッションの記録 (pushed/)・アプリの一覧 (desktop/) から拾う。
+
+DEVICE_REFRESH = 15 * 60
+DEVICE_IDLE_DAYS = 30
+
+
+def parse_time(s):
+    try:
+        return datetime.datetime.strptime(str(s)[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def age_seconds(s):
+    t = parse_time(s)
+    return (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds() if t else float("inf")
+
+
+def my_plugin_version():
+    try:
+        return load_json(plugin_root() / ".claude-plugin" / "plugin.json", {}).get("version")
+    except Exception:  # noqa
+        return None
+
+
+def device_file(cfg, name=None):
+    return store_path(cfg) / "devices" / (safe_key(name or device_id(cfg)) + ".json")
+
+
+def record_device(cfg, force=False):
+    """このデバイスの記録を共有先に書く。変わったとき・前に書いてから 15 分たったときだけ書き直す。戻り値: 書いたか"""
+    f = device_file(cfg)
+    old = load_json(f, {})
+    old = old if isinstance(old, dict) else {}
+    info = {"device": device_id(cfg), "os": os_name(), "version": my_plugin_version()}
+    if not force and all(old.get(k) == v for k, v in info.items()) and age_seconds(old.get("last")) < DEVICE_REFRESH:
+        return False
+    info["first"] = old.get("first") or now()
+    info["last"] = now()
+    save_json(f, info)
+    return True
+
+
+def known_devices(cfg):
+    """共有先に記録のあるデバイス: {safe名: {"device", "os", "version", "first", "last", "projects", "sessions"}}"""
+    st = store_path(cfg)
+    out = {}
+
+    def get(name, safe=None):
+        k = safe or safe_key(name)
+        return out.setdefault(k, {"device": name, "os": None, "version": None, "first": None, "last": None,
+                                  "projects": 0, "sessions": 0, "registered": False})
+
+    def seen(d, at):
+        if isinstance(at, str) and at and (not d["last"] or at[:19] > d["last"][:19]):
+            d["last"] = at
+
+    for f in sorted((st / "devices").glob("*.json")) if (st / "devices").is_dir() else ():
+        v = load_json(f, {})
+        if isinstance(v, dict):
+            d = get(str(v.get("device") or f.stem), f.stem)
+            d.update({k: v.get(k) for k in ("device", "os", "version", "first") if v.get(k)}, registered=True)
+            seen(d, v.get("last"))
+    for f in sorted((st / "desktop").glob("*.json")) if (st / "desktop").is_dir() else ():
+        v = load_json(f, {})
+        if isinstance(v, dict):
+            d = get(str(v.get("device") or f.stem), f.stem)
+            seen(d, v.get("at"))
+    pd = st / "projects"
+    for proj in sorted(pd.iterdir()) if pd.is_dir() else ():
+        info = load_json(proj / "project.json", {})
+        for name, v in ((info.get("devices") or {}).items() if isinstance(info, dict) else ()):
+            d = get(name)
+            d["projects"] += 1
+            if isinstance(v, dict) and v.get("os") and not d["os"]:
+                d["os"] = v["os"]
+        for f in sorted((proj / "pushed").glob("*.json")) if (proj / "pushed").is_dir() else ():
+            v = load_json(f, {})
+            if isinstance(v, dict):
+                d = get(f.stem, f.stem)
+                d["sessions"] += len(v)
+                for at in v.values():
+                    seen(d, at)
+    return out
+
+
+def device_rows(cfg):
+    me = safe_key(device_id(cfg))
+    rows = []
+    for k, d in known_devices(cfg).items():
+        a = age_seconds(d["last"])
+        rows.append(dict(d, id=k, me=k == me, idle=k != me and a > DEVICE_IDLE_DAYS * 86400,
+                         last_text=(d["last"] or "")[:16].replace("T", " ")))
+    rows.sort(key=lambda r: (not r["me"], -(parse_time(r["last"]).timestamp() if parse_time(r["last"]) else 0)))
+    return rows
+
+
+def device_paths(cfg, k):
+    """デバイス (safe名) の記録のファイル・フォルダ。セッションの中身は含まない。"""
+    st = store_path(cfg)
+    out = [st / "devices" / (k + ".json"), st / "desktop" / (k + ".json"),
+           st / "desktop" / "honored" / (k + ".json"), st / "desktop" / "requests" / k]
+    rq = st / "desktop" / "requests"
+    out += [d / (k + ".json") for d in (sorted(rq.iterdir()) if rq.is_dir() else ()) if d.is_dir()]
+    pd = st / "projects"
+    for proj in sorted(pd.iterdir()) if pd.is_dir() else ():
+        out += [proj / "sections" / (k + ".json"), proj / "pushed" / (k + ".json"), proj / "worktree" / k]
+    return [p for p in out if p.exists()]
+
+
+def project_jsons(cfg):
+    pd = store_path(cfg) / "projects"
+    return [p / "project.json" for p in (sorted(pd.iterdir()) if pd.is_dir() else ()) if (p / "project.json").is_file()]
+
+
+def find_device(cfg, name):
+    rows = device_rows(cfg)
+    hits = [r for r in rows if r["device"] == name or r["id"] == name] or \
+           [r for r in rows if r["device"].lower() == name.lower() or r["id"].lower() == safe_key(name).lower()]
+    if len(hits) != 1:
+        raise RuntimeError("デバイス {} が{}。`/session-sync:devices` で名前を確かめてください。".format(
+            name, "見つかりません" if not hits else "複数あります"))
+    return hits[0]
+
+
+def remove_device(cfg, name):
+    r = find_device(cfg, name)
+    if r["me"]:
+        raise RuntimeError("このデバイス自身は登録解除できません (名前を変えるときは `devices rename <新しい名前>`)。")
+    paths = device_paths(cfg, r["id"])
+    for p in paths:
+        shutil.rmtree(p) if p.is_dir() else p.unlink()
+    n = 0
+    for f in project_jsons(cfg):
+        info = load_json(f, {})
+        devs = info.get("devices") if isinstance(info, dict) else None
+        if isinstance(devs, dict):
+            drop = [d for d in devs if d == r["device"] or safe_key(d) == r["id"]]
+            for d in drop:
+                del devs[d]
+            if drop:
+                save_json(f, info)
+                n += 1
+    return r, len(paths) + n
+
+
+def rename_device(cfg, new):
+    new = (new or "").strip()
+    if not new or not re.match(r"^[\w.\-]+$", new):
+        raise RuntimeError("名前には英数字と . _ - が使えます。")
+    old = device_id(cfg)
+    if new == old:
+        return 0
+    ok, nk = safe_key(old), safe_key(new)
+    if nk in known_devices(cfg) and nk != ok:
+        raise RuntimeError("{} という名前のデバイスがもう共有先にあります。".format(new))
+    moved = 0
+    for p in device_paths(cfg, ok):
+        q = p.parent / (nk + p.suffix) if p.is_file() else p.parent / nk
+        if q.exists():
+            shutil.rmtree(q) if q.is_dir() else q.unlink()
+        p.rename(q)
+        if q.is_file() and q.parent.name in ("devices", "desktop"):
+            v = load_json(q, {})
+            if isinstance(v, dict) and "device" in v:
+                v["device"] = new
+                save_json(q, v)
+        moved += 1
+    for f in project_jsons(cfg):
+        info = load_json(f, {})
+        devs = info.get("devices") if isinstance(info, dict) else None
+        if isinstance(devs, dict) and old in devs:
+            devs[new] = devs.pop(old)
+            save_json(f, info)
+            moved += 1
+    cfg["device"] = new
+    save_config(cfg)
+    return moved
+
+
+def cmd_devices(args):
+    cfg = load_config()
+    store_fetch(cfg)
+    if args.action == "remove":
+        r, n = remove_device(cfg, args.name)
+        store_commit(cfg, "ccshare: remove device {} from {}".format(r["device"], device_id(cfg)))
+        print("{} を登録解除しました (記録 {} 件を共有先から削除)。共有したセッションはそのまま残ります。".format(r["device"], n))
+        print("  {} でまた同期すると、自動でまた登録されます。".format(r["device"]))
+        return
+    if args.action == "rename":
+        old = device_id(cfg)
+        rename_device(cfg, args.name)
+        record_device(cfg, force=True)
+        store_commit(cfg, "ccshare: rename device {} to {}".format(old, device_id(cfg)))
+        print("このデバイスの名前を {} から {} に変えました。".format(old, device_id(cfg)))
+        return
+    rows = device_rows(cfg)
+    if args.json:
+        print_json({"device": device_id(cfg), "idle_days": DEVICE_IDLE_DAYS, "devices": rows})
+        return
+    if not rows:
+        print("共有先にデバイスの記録はまだありません。")
+        return
+    print("共有先を使っているデバイス (最後に送った時刻は UTC):")
+    for r in rows:
+        bits = [r["os"] or "OS 不明", "v" + r["version"] if r["version"] else "",
+                "作業フォルダ {}".format(r["projects"]) if r["projects"] else "",
+                "送ったセッション {}".format(r["sessions"]) if r["sessions"] else ""]
+        print("  {}{}  最後に送った時刻 {}  ({}){}".format(
+            "* " if r["me"] else "  ", r["device"], r["last_text"] or "不明", ", ".join(b for b in bits if b),
+            "  ← {} 日以上使っていません".format(DEVICE_IDLE_DAYS) if r["idle"] else ""))
+    print("* はこのデバイス。使わなくなったデバイスは `/session-sync:devices remove <名前>` で登録解除できます。")
 
 
 def pull_sessions(cfg, state, key, root, skip=()):
@@ -3017,7 +3433,7 @@ def git_env_args(args):
     return out
 
 
-STORE_DATA = ("config", "projects", "desktop", "ccshare.json", "mcp.json", "plugins.json", ENC_DIR)
+STORE_DATA = ("config", "projects", "desktop", "devices", "ccshare.json", "mcp.json", "plugins.json", ENC_DIR)
 
 
 def cmd_init(args):
@@ -5031,7 +5447,7 @@ def cmd_encrypt(args):
         encrypt_off(cfg)
 
 
-PLAIN_DATA = ("config", "projects", "desktop", "ccshare.json", "mcp.json", "plugins.json")
+PLAIN_DATA = ("config", "projects", "desktop", "devices", "ccshare.json", "mcp.json", "plugins.json")
 
 
 def encrypt_on(cfg, args):
@@ -5690,6 +6106,16 @@ def main():
     a.add_argument("--show", action="store_true", help=argparse.SUPPRESS)
     a.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     a.set_defaults(fn=cmd_encrypt)
+    a = sp.add_parser("restore", help="取り込みで書き換えた設定を元に戻す (list / <ID> / latest)")
+    a.add_argument("target", nargs="?", help="list (既定) / 控えの ID / latest (最後の取り込みの前)")
+    a.add_argument("--share", action="store_true", help="戻した設定を共有先にも送り、ほかのデバイスもこの設定にする")
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(fn=cmd_restore)
+    a = sp.add_parser("devices", help="共有先を使っているデバイスの一覧・登録解除・名前の変更")
+    a.add_argument("action", nargs="?", choices=["list", "remove", "rename"], default="list")
+    a.add_argument("name", nargs="?", help="remove: 登録解除するデバイス / rename: このデバイスの新しい名前")
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(fn=cmd_devices)
     a = sp.add_parser("plugins", help="共有しているプラグインの一覧 / 今すぐ送る (push)・入れる (pull)")
     a.add_argument("action", nargs="?", choices=["list", "push", "pull"], default="list")
     a.add_argument("--note", action="store_true", help=argparse.SUPPRESS)
